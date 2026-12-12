@@ -1,0 +1,35 @@
+*.iml
+.kotlin
+.gradle
+**/build/
+xcuserdata
+!src/**/build/
+local.properties
+.idea
+.DS_Store
+captures
+.externalNativeBuild
+.cxx
+*.xcodeproj/*
+!*.xcodeproj/project.pbxproj
+!*.xcodeproj/xcshareddata/
+!*.xcodeproj/project.xcworkspace/
+!*.xcworkspace/contents.xcworkspacedata
+**/xcshareddata/WorkspaceSettings.xcsettings
+node_modules/
+scratch/
+graphify-out/
+hs_err_pid*.log
+# Правила и конфиги агентов (строго локально на этой машине, исключены из Git)
+.agents/
+AGENTS.md
+GEMINI.md
+GEMINI.md.txt
+.android/
+.gradle_home/
+.rbpo-cache/
+# Локальные ключи и профили подписи не должны попадать в репозиторий.
+*.jks
+*.keystore
+*.p12
+*.mobileprovision

@@ -1,0 +1,1744 @@
+package io.github.audiz.player
+
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import io.github.audiz.AudioPlayer
+import io.github.audiz.SystemMediaControls
+import io.github.audiz.TrackPlaySource
+import io.github.audiz.acquirePlaybackWakeLock
+import io.github.audiz.currentTimeMillis
+import io.github.audiz.getFileSize
+import io.github.audiz.loadAppConfig
+import io.github.audiz.localFileExists
+import io.github.audiz.releasePlaybackWakeLock
+import io.github.audiz.saveAppConfig
+import io.github.audiz.AppConfigKeys
+import io.github.audiz.stream.LocalStreamProxy
+import io.github.audiz.api.MusicRepository
+import io.github.audiz.models.DownloadedTrackAudio
+import io.github.audiz.models.FullTrackInfo
+import io.github.audiz.DispatcherIO
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlin.concurrent.Volatile
+
+/**
+ * 🎵 Выделенный менеджер воспроизведения музыки и управления очередью треков.
+ * Инкапсулирует:
+ * - Стейт-машину аудиоплеера (play, pause, seek, volume, прогресс, битрейт).
+ * - Аппаратную интеграцию (AudioPlayer, SystemMediaControls, PlatformWakeLock).
+ * - Навигацию по истории и очереди треков (Next, Prev, Shuffle, loop).
+ *
+ * Выбор следующего/предыдущего трека — [PlaybackNavigator], предзагрузка — [TrackPreloader],
+ * сохранение очереди «Далее» — [PlaybackQueuePersistence], запись аудио на диск — [DownloadedAudioWriter].
+ */
+class PlaybackManager(
+    private val scope: CoroutineScope,
+    private val repository: MusicRepository,
+    val localTrackResolver: LocalTrackResolver,
+    val queueSource: PlaybackQueueSource,
+    val queueManager: PlaybackQueueManager = PlaybackQueueManager(),
+    val waveBridge: WavePlaybackBridge? = null,
+    private val getSelectedQuality: () -> String,
+    private val isRecordToDisk: () -> Boolean,
+    private val onTrackSavedToDisk: (() -> Unit)? = null,
+    private val onTrackStarted: ((trackId: String, title: String, artist: String, coverUri: String?, isWave: Boolean, source: TrackPlaySource) -> Unit)? = null,
+    private val onError: (String) -> Unit = {},
+    private val onTrackMetadataChanged: ((FullTrackInfo) -> Unit)? = null,
+    private val onPlaybackConfirmed: ((String) -> Unit)? = null,
+) {
+    val upNextQueue = UpNextQueue()
+    private var restoringUpNext = false
+    private val queuePersistence = PlaybackQueuePersistence(scope)
+    private val navigator = PlaybackNavigator(upNextQueue, queueManager, queueSource, waveBridge, ::findTrackInfo)
+    private val audioWriter = DownloadedAudioWriter(repository, localTrackResolver, ::findTrackInfo)
+    private val preloader = TrackPreloader(
+        scope = scope,
+        repository = repository,
+        localTrackResolver = localTrackResolver,
+        audioWriter = audioWriter,
+        getSelectedQuality = getSelectedQuality,
+        isRecordToDisk = isRecordToDisk,
+        onTrackSavedToDisk = onTrackSavedToDisk,
+        currentTrackId = { trackId },
+        plannedNextTrackId = { plannedNextTrack?.id },
+        coverUriForTags = { coverUri },
+    )
+
+    /** Освобождает только фоновый ByteArray следующего трека; текущее воспроизведение и очередь не меняются. */
+    fun releasePreloadedAudioForHeavyDownload() {
+        preloader.reset()
+    }
+
+    suspend fun restoreUpNextQueue() {
+        val saved = queuePersistence.load()
+        if (saved != null && upNextQueue.state == UpNextState()) {
+            // Санитизация восстановленного состояния: стек «вперёд» (redo)
+            // и подвешенная точка возврата после перезапуска могут указывать
+            // на треки вне текущего списка — при естественном завершении
+            // трека очередь «прыгала» на несколько позиций. Доверяем им
+            // только если восстанавливается играющий вставленный трек
+            // (законная середина очереди «Далее»).
+            val legitSuspend = saved.suspended && saved.current?.inserted == true
+            val sanitized = saved.copy(
+                forward = emptyList(),
+                suspended = legitSuspend,
+                resumeTrack = if (legitSuspend) saved.resumeTrack else null,
+                resumePrepared = false,
+            )
+            upNextQueue.restore(sanitized)
+            queueManager.playedInCycleTrackIds.addAll(saved.shuffleCycle)
+            restoringUpNext = saved.current?.inserted == true
+            if (restoringUpNext) saved.current?.track?.let { setInitialTrack(it) }
+        }
+        queuePersistence.startAutoSave(upNextQueue)
+    }
+
+    fun addToUpNext(track: FullTrackInfo, first: Boolean = false) {
+        // FckCensor: регистрируем контекст для YTM-фолбэка (срабатывает до preload)
+        try { io.github.audiz.fckcensor.YtmFallback.registerTrack(track.id, track) } catch (_: Exception) {}
+        val state = upNextQueue.state
+        if (state.pending.isEmpty() && !state.suspended && state.forward.isEmpty()) {
+            val resume = navigator.calculateResumeTrack(trackId)
+            upNextQueue.prepareResume(resume, trackId, queueManager.playedInCycleTrackIds)
+        }
+        upNextQueue.add(track, first)
+        refreshUpNextPreload()
+    }
+
+    fun refreshUpNextPreload() {
+        preloader.cancel()
+        preloader.clearAudio()
+        plannedNextTrack = null
+        plannedNextTrack = calculateNextTrackCandidate()
+        if (isPlaying) schedulePreload()
+    }
+
+    fun clearUpNextForSelection() {
+        restoringUpNext = false
+        upNextQueue.reset()
+        plannedNextTrack = null
+    }
+
+    private fun playUpNextTrack(track: FullTrackInfo, source: TrackPlaySource, crossfadeMs: Long = 0L) {
+        val waveIndex = waveBridge?.waveTracks?.indexOfFirst { PlaybackQueueManager.isSameTrack(it, track.id) } ?: -1
+        if (waveBridge?.isWaveMode == true && upNextQueue.state.current?.inserted == false && waveIndex >= 0) {
+            waveBridge.playWaveTrack(waveIndex, source, crossfadeMs)
+        } else {
+            playTrack(track.id, track.title, track.artists.joinToString { it.name },
+                targetAlbumId = track.albums.firstOrNull()?.id, targetCoverUri = track.coverUri,
+                isManualSelection = false, source = source, crossfadeMs = crossfadeMs, queueSelection = true)
+        }
+    }
+
+    /** Сейчас играет трек из очереди «Далее», а не из исходного списка или Волны. */
+    val isPlayingUpNextTrack: Boolean get() = navigator.isPlayingUpNextTrack
+
+    /**
+     * Единая точка автоперехода после окончания трека: очередь «Далее» всегда имеет приоритет над Волной.
+     * [finished] = false означает, что трек не доигран (ошибка), и о завершении Волне не сообщаем.
+     */
+    internal fun advanceAfterTrackEnd(prevId: String? = trackId, crossfadeMs: Long, finished: Boolean = true) {
+        val bridge = waveBridge
+        if (bridge?.isWaveMode == true && !navigator.hasUpNextTransition) {
+            bridge.onWaveTrackFinished(crossfadeMs)
+            return
+        }
+        if (finished && bridge?.isWaveMode == true && !isPlayingUpNextTrack) {
+            bridge.reportWaveTrackFinished(prevId)
+        }
+        playNextTrack(prevId, source = TrackPlaySource.PLAY, crossfadeMs = crossfadeMs)
+    }
+
+    private fun skipFailedUpNext(id: String) {
+        if (upNextQueue.state.current?.inserted == true && upNextQueue.state.current?.track?.id == id) {
+            upNextQueue.discardFailedCurrent()
+            scope.launch { playNextTrack(id, TrackPlaySource.PLAY) }
+        }
+    }
+
+    /**
+     * Вторичный конструктор для 100% обратной совместимости с тестами и существующим кодом.
+     */
+    constructor(
+        scope: CoroutineScope,
+        repository: MusicRepository,
+        getMusicStoragePath: () -> String,
+        getSelectedQuality: () -> String,
+        isRecordToDisk: () -> Boolean,
+        onTrackSavedToDisk: (() -> Unit)? = null,
+        isTrackDownloaded: (artist: String, title: String) -> Boolean = { _, _ -> false },
+        getLoadedTracks: () -> List<FullTrackInfo>,
+        getSearchTracks: () -> List<FullTrackInfo> = { emptyList() },
+        onLoadMoreTracks: (suspend () -> Boolean)? = null,
+        isWaveMode: () -> Boolean = { false },
+        onPlayWaveByIndex: ((Int, TrackPlaySource) -> Unit)? = null,
+        onPlayNextWave: (() -> Unit)? = null,
+        onPlayPrevWave: (() -> Unit)? = null,
+        onWaveTrackFinished: ((crossfadeMs: Long) -> Unit)? = null,
+        onInitialWave: ((autoPlay: Boolean, source: TrackPlaySource) -> Unit)? = null,
+        getWaveTracks: () -> List<FullTrackInfo> = { emptyList() },
+        getWaveCurrentIndex: () -> Int = { 0 },
+        getNextWaveTrack: (() -> FullTrackInfo?)? = null,
+        onWaveTrackFinishedReported: ((trackId: String?) -> Unit)? = null,
+        onError: (String) -> Unit = {}
+    ) : this(
+        scope = scope,
+        repository = repository,
+        localTrackResolver = LocalTrackResolver(getMusicStoragePath),
+        queueSource = object : PlaybackQueueSource {
+            override fun getLoadedTracks(): List<FullTrackInfo> = getLoadedTracks()
+            override fun getSearchTracks(): List<FullTrackInfo> = getSearchTracks()
+            override suspend fun loadMoreTracks(): Boolean = onLoadMoreTracks?.invoke() ?: false
+        },
+        queueManager = PlaybackQueueManager(),
+        waveBridge = object : WavePlaybackBridge {
+            override val isWaveMode: Boolean get() = isWaveMode()
+            override val waveTracks: List<FullTrackInfo> get() = getWaveTracks()
+            override val waveCurrentIndex: Int get() = getWaveCurrentIndex()
+            override fun playWaveTrack(index: Int, source: TrackPlaySource, crossfadeMs: Long) {
+                onPlayWaveByIndex?.invoke(index, source)
+            }
+            override fun playNextWaveTrack(crossfadeMs: Long, source: TrackPlaySource) { onPlayNextWave?.invoke() }
+            override fun playPrevWaveTrack() { onPlayPrevWave?.invoke() }
+            override fun onWaveTrackFinished(crossfadeMs: Long) { onWaveTrackFinished?.invoke(crossfadeMs) }
+            override fun loadInitialWave(autoPlay: Boolean, source: TrackPlaySource) { onInitialWave?.invoke(autoPlay, source) }
+            override fun resumeOrLoadWave(autoPlay: Boolean, source: TrackPlaySource) {
+                if (autoPlay && waveTracks.isNotEmpty()) playWaveTrack(waveCurrentIndex, source)
+                else onInitialWave?.invoke(autoPlay, source)
+            }
+            override fun getNextWaveTrackCandidate(): FullTrackInfo? = getNextWaveTrack?.invoke()
+            override fun reportWaveTrackFinished(trackId: String?) { onWaveTrackFinishedReported?.invoke(trackId) }
+        },
+        getSelectedQuality = getSelectedQuality,
+        isRecordToDisk = isRecordToDisk,
+        onTrackSavedToDisk = onTrackSavedToDisk,
+        onError = onError
+    )
+
+    companion object {
+        const val PREV_RESTART_THRESHOLD_MS = 5000L // 5 секунд: если трек играет дольше, ⏮ начинает его сначала
+        const val PREV_DOUBLE_CLICK_WINDOW_MS = 2000L // 2 секунды: окно для повторного нажатия ⏮ для перехода на предыдущий
+    }
+
+    val audioPlayer = AudioPlayer()
+    val systemMediaControls = SystemMediaControls()
+    var isTrackLiked: ((String?) -> Boolean)? = null
+
+    var isPlaying by mutableStateOf(false)
+        private set
+    var isPaused by mutableStateOf(false)
+        private set
+    var trackId by mutableStateOf<String?>(null)
+        private set
+    var albumId by mutableStateOf<Long?>(null)
+        private set
+    var trackTitle by mutableStateOf("")
+        private set
+    var artistName by mutableStateOf("")
+        private set
+    var durationMs by mutableStateOf(0L)
+        private set
+    var positionMs by mutableStateOf(0L)
+        private set
+    var bitrate by mutableStateOf<Int?>(null)
+        private set
+    var coverUri by mutableStateOf<String?>(null)
+        private set
+    var volume by mutableStateOf(loadAppConfig(AppConfigKeys.PLAYER_VOLUME)?.toFloatOrNull() ?: 1f)
+        private set
+
+    // 📻 Плавный переход между треками (Кроссфейд в секундах, 0 = Выкл / Умный стык)
+    var crossfadeSeconds by mutableStateOf(loadAppConfig(AppConfigKeys.PLAYER_CROSSFADE_SECONDS)?.toIntOrNull() ?: 3)
+
+    val isShuffleEnabled: Boolean get() = queueManager.isShuffleEnabled
+
+    var isNextLoading by mutableStateOf(false)
+        private set
+    var isPrevLoading by mutableStateOf(false)
+        private set
+    var isPlayLoading by mutableStateOf(false)
+        private set
+
+    var currentPlayingFilePath: String? = null
+        private set
+    var currentPlayingSizeBytes: Long? = null
+        private set
+    var isCurrentTrackHQ: Boolean = false
+        private set
+
+    var plannedNextTrack: FullTrackInfo?
+        get() = queueManager.plannedNextTrack
+        set(value) { queueManager.plannedNextTrack = value }
+    val preloadedAudio: PreloadedAudio? get() = preloader.preloadedAudio
+
+    // ⏱ Запас на запуск следующего трека перед кроссфейдом по фактическим замерам
+    private val transitionLead = TransitionLeadEstimator { currentTimeMillis() }
+
+    private var progressJob: Job? = null
+    private var playTrackJob: Job? = null
+    @kotlin.concurrent.Volatile private var isSeeking: Boolean = false
+    @kotlin.concurrent.Volatile private var hasTriggeredAutoAdvance: Boolean = false
+    // ID трека, чей старт физически подтвердил плеер (onPlaybackStarted).
+    // В переходном окне (trackId уже новый, а mediaPlayer ещё старый) позиция
+    // и длительность принадлежат ПРЕДЫДУЩЕМУ треку: progress-poll обязан её
+    // игнорировать, иначе чужая позиция сбрасывает флаг автоперехода и через
+    // ~3 секунды попадает в near-end окно нового трека — срабатывает ВТОРОЙ
+    // переход и ещё не заигравший трек пропускается.
+    @kotlin.concurrent.Volatile private var playbackStartConfirmedTrackId: String? = null
+    @kotlin.concurrent.Volatile private var lastSeekTimestamp: Long = 0L
+    @kotlin.concurrent.Volatile private var lastPrevClickTimestamp: Long = 0L
+    private var trackStartSystemTime: Long = 0L
+
+    val playbackHistory: MutableList<String> get() = queueManager.playbackHistory
+    val forwardHistory: MutableList<String> get() = queueManager.forwardHistory
+
+    var wasInterruptedBySystem: Boolean = false
+        private set
+
+    init {
+        audioPlayer.setVolume(volume)
+
+        systemMediaControls.initialize(
+            onPlay = ::play,
+            onPause = ::pause,
+            onTogglePlayPause = ::togglePlayPause,
+            onNext = { playNextTrack() },
+            onPrev = { playPrevTrack() },
+            onSeek = { seekTo(it) }
+        )
+
+        audioPlayer.setOnCompletionListener {
+            if (!hasTriggeredAutoAdvance) {
+                handleTrackFinished(isNaturalCompletion = true)
+            }
+        }
+
+        // 📻 Нативный аппаратный тайм-обсервер (надежно срабатывает в фоне / при выключенном экране на iOS)
+        audioPlayer.setOnNearEndListener {
+            val totalDur = if (durationMs > 0) durationMs else audioPlayer.getDurationMs()
+            val effectiveCrossfadeMs = effectiveCrossfadeMs(totalDur)
+
+            if (!hasTriggeredAutoAdvance && !isSeeking && isPlaying && !isPaused && totalDur > 6000L) {
+                hasTriggeredAutoAdvance = true
+                if (effectiveCrossfadeMs > 0L) {
+                    transitionLead.onTransitionRequested(isNextTrackLocal(), isNextTrackPreloaded())
+                }
+                println("PlaybackManager: 📻 Аппаратный TimeObserver: автопереход к следующему треку (кроссфейд: ${effectiveCrossfadeMs}мс)")
+                advanceAfterTrackEnd(crossfadeMs = effectiveCrossfadeMs)
+            }
+        }
+
+        audioPlayer.setOnPlaybackStartedListener {
+            // Контекст захватывается СИНХРОННО: к моменту исполнения корутины
+            // trackId может уже указывать на другой трек.
+            val startedId = trackId
+            scope.launch {
+                startedId?.let { onPlaybackConfirmed?.invoke(it) }
+                // Плеер реально переключился на новый трек: с этого момента
+                // позиция принадлежит ему, а EOF предыдущего плеера глушится
+                // нативно (attachCompletion: mediaPlayer === player). Флаг
+                // автоперехода можно безопасно снять — именно ЗДЕСЬ, а не по
+                // позиции: в переходном окне poll видит позицию старого трека
+                // и снимал бы флаг задолго до реального старта нового.
+                if (startedId != null && trackId == startedId) {
+                    playbackStartConfirmedTrackId = startedId
+                    hasTriggeredAutoAdvance = false
+                }
+                transitionLead.onPlaybackStarted()
+                isNextLoading = false
+                isPrevLoading = false
+                isPlayLoading = false
+                isPlaying = true
+                isPaused = false
+                releasePlaybackWakeLock()
+                systemMediaControls.updatePlaybackState(true, false, positionMs)
+                startProgressPolling()
+            }
+        }
+
+        audioPlayer.setOnErrorListener { errorMsg ->
+            scope.launch {
+                handlePlaybackError(errorMsg)
+            }
+        }
+
+        audioPlayer.setOnInterruptionListener { shouldPause, canResume ->
+            scope.launch {
+                if (shouldPause) {
+                    if (!canResume) wasInterruptedBySystem = false
+                    if (isPlaying && !isPaused) {
+                        positionMs = audioPlayer.getCurrentPositionMs()
+                        audioPlayer.pause()
+                        isPaused = true
+                        wasInterruptedBySystem = canResume
+                        systemMediaControls.updatePlaybackState(isPlaying = false, isPaused = true, positionMs)
+                    }
+                } else {
+                    val shouldResume = wasInterruptedBySystem && isPaused && canResume
+                    wasInterruptedBySystem = false
+                    if (shouldResume) resumePausedPlayback()
+                }
+            }
+        }
+
+        try {
+            LocalStreamProxy.start(
+                repository = repository,
+                getMusicStoragePath = localTrackResolver.getMusicStoragePath,
+                isRecordToDisk = isRecordToDisk,
+                onTrackSaved = { savedTrackId, filePath ->
+                    if (trackId == savedTrackId) {
+                        currentPlayingFilePath = filePath
+                        currentPlayingSizeBytes = getFileSize(filePath).takeIf { it > 0 }
+                    }
+                    onTrackSavedToDisk?.invoke()
+                }
+            )
+        } catch (e: Throwable) {
+            println("PlaybackManager: Ошибка запуска LocalStreamProxy: ${e.message}")
+        }
+
+        // FckCensor: список автоподмен без цензуры (фоновое обновление раз в 12 ч)
+        // + обновление пула Invidious-инстансов для YTM-фолбэка
+        try {
+            io.github.audiz.fckcensor.UncensorSources.startListRefresh(scope)
+            io.github.audiz.FckOverridesPersistence.init()
+            // Каталог Deezer: локальные лайки (треки/исполнители/альбомы)
+            io.github.audiz.DeezerLikesStore.init()
+            // Каталог YouTube Music: локальные лайки по тем же правилам
+            io.github.audiz.YtmLikesStore.init()
+            // Лайки «Торрент»: треки/исполнители/альбомы, воспроизведённые с торрента
+            io.github.audiz.TorrentLikesStore.init()
+            // YouTube Music: cookie аккаунта Google (SAPISID) для авторизованных
+            // запросов Innertube. Без cookie — анонимный режим.
+            io.github.audiz.fckcensor.YtmCatalog.cookieProvider = {
+                loadAppConfig(AppConfigKeys.YTM_COOKIE)?.takeIf { it.isNotBlank() }
+            }
+            // YouTube Music: OAuth-токены (вход по коду, как на ТВ). Google
+            // блокирует OAuth во встроенных WebView — этот способ без WebView.
+            // Access-токен живёт ~час: протухший обновляем по refresh-токену.
+            io.github.audiz.fckcensor.YtmCatalog.tokenAvailable = {
+                !loadAppConfig(AppConfigKeys.YTM_REFRESH_TOKEN).isNullOrBlank()
+            }
+            io.github.audiz.fckcensor.YtmCatalog.tokenProvider = tokenProvider@{
+                val refresh = loadAppConfig(AppConfigKeys.YTM_REFRESH_TOKEN)
+                    ?.takeIf { it.isNotBlank() } ?: return@tokenProvider null
+                val access = loadAppConfig(AppConfigKeys.YTM_ACCESS_TOKEN)
+                    ?.takeIf { it.isNotBlank() }
+                val expiresAt = loadAppConfig(AppConfigKeys.YTM_TOKEN_EXPIRES_AT)?.toLongOrNull() ?: 0L
+                if (access != null && currentTimeMillis() < expiresAt - 60_000L) {
+                    return@tokenProvider access
+                }
+                val t = runCatching { io.github.audiz.fckcensor.YtmDeviceAuth.refresh(refresh) }
+                    .getOrNull() ?: return@tokenProvider null
+                saveAppConfig(AppConfigKeys.YTM_ACCESS_TOKEN, t.accessToken)
+                saveAppConfig(
+                    AppConfigKeys.YTM_TOKEN_EXPIRES_AT,
+                    ((currentTimeMillis() / 1000L + t.expiresInSec) * 1000L).toString(),
+                )
+                t.accessToken
+            }
+            // Починка записей, сохранённых с пустыми метаданными (баг v1.6.4–1.6.5)
+            scope.launch { runCatching { io.github.audiz.DeezerLikesStore.repairBlankMetadata() } }
+            // Починка исполнителей, сохранённых без обложки (баг v1.6.6 и раньше)
+            scope.launch { runCatching { io.github.audiz.DeezerLikesStore.repairBlankArtistPictures() } }
+            // Персистентный кэш резолва источников: повторный запуск трека
+            // после перезапуска приложения стартует мгновенно (TTL 4 ч)
+            io.github.audiz.fckcensor.YtmFallback.cacheStore = object : io.github.audiz.fckcensor.YtmFallback.CacheStore {
+                override fun loadRaw(): String? = loadAppConfig(AppConfigKeys.YTM_RESOLVE_CACHE)
+                override fun saveRaw(raw: String) = saveAppConfig(AppConfigKeys.YTM_RESOLVE_CACHE, raw)
+            }
+            // Deezer-аккаунт: ARL хранится локально, сессия поднимается в фоне;
+            // с ней dz-треки играют ПОЛНЫЕ версии с Deezer (по умолчанию).
+            io.github.audiz.fckcensor.DeezerGateway.sessionStore = object : io.github.audiz.fckcensor.DeezerGateway.SessionStore {
+                override fun load(): String? = loadAppConfig(AppConfigKeys.DZ_ARL)
+                override fun save(arl: String?) {
+                    if (arl == null) saveAppConfig(AppConfigKeys.DZ_ARL, "")
+                    else saveAppConfig(AppConfigKeys.DZ_ARL, arl)
+                }
+            }
+            scope.launch { runCatching { io.github.audiz.fckcensor.DeezerGateway.restoreSession() } }
+            io.github.audiz.fckcensor.FckCensorStore.init(
+                getBytes = { url -> repository.fetchBytes(url) },
+                cache = object : io.github.audiz.fckcensor.FckCensorStore.FckCensorCache {
+                    override suspend fun read(): ByteArray? =
+                        loadAppConfig(AppConfigKeys.FCK_LIST_CACHE)?.takeIf { it.isNotBlank() }?.encodeToByteArray()
+
+                    override suspend fun write(bytes: ByteArray) {
+                        saveAppConfig(AppConfigKeys.FCK_LIST_CACHE, bytes.decodeToString())
+                    }
+                },
+            )
+            io.github.audiz.fckcensor.FckCensorStore.startAutoRefresh(scope)
+            // Точная база ym-liberty тоже поднимается из локального снимка:
+            // известные ID распознаются сразу, без ожидания сети и VPN.
+            io.github.audiz.fckcensor.YmLibertyStore.cacheStore = object : io.github.audiz.fckcensor.YmLibertyStore.CacheStore {
+                override fun loadRaw(): String? = loadAppConfig(AppConfigKeys.YM_LIBERTY_LIST_CACHE)
+                override fun saveRaw(raw: String) = saveAppConfig(AppConfigKeys.YM_LIBERTY_LIST_CACHE, raw)
+            }
+            io.github.audiz.fckcensor.YmLibertyStore.startAutoRefresh(scope)
+        } catch (e: Throwable) {
+            println("PlaybackManager: Ошибка инициализации FckCensor: ${e.message}")
+        }
+
+        // FckCensor: у версий «без цензуры» с YouTube длительность часто
+        // отличается от релизной (интро/аутро заливки). По факту меты замены
+        // уточняем длительность, чтобы авто-завершение/кроссфейд/«тихий хвост»
+        // не обрывали трек раньше реального конца аудио.
+        try {
+            repository.onReplacementStreamMeta = { metaTrackId, meta ->
+                if (metaTrackId == trackId) {
+                    val br = meta.bitrate
+                    if (br != null && br > 0 && meta.totalSizeBytes > 0L) {
+                        val estimatedMs = meta.totalSizeBytes * 8L * 1000L / br
+                        if (estimatedMs > durationMs + 1500L) {
+                            println("PlaybackManager: ⏱ Длительность замены уточнена: $durationMs → $estimatedMs мс (${meta.totalSizeBytes} байт @ ${br}бит/с)")
+                            durationMs = estimatedMs
+                        }
+                    }
+                }
+            }
+        } catch (e: Throwable) {
+            println("PlaybackManager: Ошибка подписки на мету замены: ${e.message}")
+        }
+
+        // FckCensor: смена источника (трек/альбом/исполнитель) перезапускает
+        // текущий трек на новом источнике без ручного переключения.
+        try {
+            val prevHandler = io.github.audiz.fckcensor.YtmFallback.onOverrideChanged
+            io.github.audiz.fckcensor.YtmFallback.onOverrideChanged = { changedKey, value ->
+                prevHandler?.invoke(changedKey, value)
+                val current = trackId
+                val title = trackTitle
+                if (current != null && title.isNotBlank() &&
+                    io.github.audiz.fckcensor.YtmFallback.scopeAffects(changedKey, current)
+                ) {
+                    io.github.audiz.fckcensor.YtmFallback.invalidate(current)
+                    playTrack(
+                        targetTrackId = current,
+                        targetTrackTitle = title,
+                        targetArtistName = artistName,
+                        isManualSelection = false,
+                        source = TrackPlaySource.PLAY,
+                        queueSelection = true,
+                    )
+                }
+            }
+        } catch (e: Throwable) {
+            println("PlaybackManager: Ошибка подписки на смену источника: ${e.message}")
+        }
+    }
+
+    /** Попытки повторного резолва подменённого трека (чтобы не зациклиться). */
+    private val replacementRetryAttempts = HashMap<String, Int>()
+    private val maxManualSourceRetries = 3
+    private val maxAutoReresolveRetries = 2
+
+    /**
+     * Сбой воспроизведения трека, для которого работала подмена аудио.
+     * Ручной выбор источника: НЕ играем цензурный оригинал и НЕ пропускаем трек —
+     * сбрасываем кэш и перезапрашиваем выбранный источник (ссылки googlevideo
+     * протухают ~через 6 часов, поэтому нужен свежий резолв). После нескольких
+     * неудач — стоп с сообщением, но всё равно без оригинала и без пропуска.
+     * Автоподмена: сначала свежий резолв, затем (как раньше) один раз оригинал.
+     * true = ситуация обработана (пропуск не нужен).
+     */
+    private fun retryOriginalInsteadOfSkip(
+        id: String,
+        title: String,
+        resumePositionOverrideMs: Long? = null,
+    ): Boolean {
+        // Треки из каталогов Deezer (dz:) и YouTube Music (ytm:) в Яндексе не
+        // существуют: для них нет оригинала и перескакивать нельзя — ведём
+        // себя как с ручным источником.
+        val isDeezer = runCatching {
+            io.github.audiz.fckcensor.DeezerClient.isDeezerTrackId(id)
+        }.getOrDefault(false)
+        val isYtm = runCatching {
+            io.github.audiz.fckcensor.YtmCatalog.isYtmTrackId(id)
+        }.getOrDefault(false)
+        val isForeignCatalog = isDeezer || isYtm
+        val replaced = isForeignCatalog || runCatching {
+            io.github.audiz.fckcensor.YtmFallback.isReplaced(id) ||
+                io.github.audiz.fckcensor.FckCensorSpoofer.hasReplacement(id)
+        }.getOrDefault(false)
+        if (!replaced) return false
+        if (title.isBlank()) return false
+
+        val manual = isForeignCatalog || runCatching {
+            io.github.audiz.fckcensor.YtmFallback.hasManualUncensorOverride(id)
+        }.getOrDefault(false)
+        // Заведомо цензурный трек: оригинал Яндекса — это и есть цензура,
+        // откатываться на него нельзя (как и при ручном выборе источника).
+        val knownCensored = runCatching {
+            io.github.audiz.fckcensor.YtmFallback.isKnownCensoredTrack(id)
+        }.getOrDefault(false)
+        val strictNoOriginal = manual || knownCensored
+        val attempts = replacementRetryAttempts[id] ?: 0
+        val maxAttempts = if (strictNoOriginal) maxManualSourceRetries else maxAutoReresolveRetries
+
+        if (attempts < maxAttempts) {
+            replacementRetryAttempts[id] = attempts + 1
+            // Отмечаем умерший источник ДО инвалидации кэша: noteSourceFailure
+            // читает sourceId из закэшированной меты, а перерезолв исключит
+            // этот videoId из выдачи — иначе выбирался бы ТОТ ЖЕ мёртвый
+            // источник и трек падал снова на той же ссылке.
+            val resumePositionMs = (resumePositionOverrideMs ?: positionMs).coerceAtLeast(0L)
+            io.github.audiz.fckcensor.YtmFallback.noteSourceFailure(id)
+            io.github.audiz.fckcensor.YtmFallback.invalidate(id)
+            io.github.audiz.util.AppLogger.d(
+                "PlaybackManager",
+                "Перезапрос источника без цензуры для '$title' (попытка ${attempts + 1}/$maxAttempts)"
+            )
+            playTrack(
+                targetTrackId = id,
+                targetTrackTitle = title,
+                targetArtistName = artistName,
+                isManualSelection = false,
+                source = TrackPlaySource.PLAY,
+                queueSelection = true,
+                resumePositionMs = resumePositionMs,
+            )
+            return true
+        }
+
+        if (strictNoOriginal) {
+            // Ручной источник или заведомо цензурный трек: НЕ играем оригинал
+            // (это цензура) и НЕ перескакиваем на следующий трек — только
+            // сообщение об ошибке.
+            replacementRetryAttempts.remove(id)
+            onError("Источник без цензуры недоступен: $title. Попробуй ещё раз чуть позже.")
+            return true
+        }
+
+        // Агрессивная подмена НЕцензурного трека после неудачного свежего
+        // резолва — один раз оригинал Яндекса (он не цензурный, это безопасно).
+        replacementRetryAttempts.remove(id)
+        io.github.audiz.fckcensor.YtmFallback.bypassOnce(id)
+        io.github.audiz.fckcensor.FckCensorSpoofer.bypassOnce(id)
+        io.github.audiz.fckcensor.YtmFallback.invalidate(id)
+        playTrack(
+            targetTrackId = id,
+            targetTrackTitle = title,
+            targetArtistName = artistName,
+            isManualSelection = false,
+            source = TrackPlaySource.PLAY,
+            queueSelection = true,
+        )
+        return true
+    }
+
+    fun changeVolume(newVolume: Float) {
+        volume = newVolume
+        audioPlayer.setVolume(newVolume)
+        saveAppConfig(AppConfigKeys.PLAYER_VOLUME, newVolume.toString())
+    }
+
+    fun changeCrossfade(seconds: Int) {
+        val clamped = seconds.coerceIn(0, 12)
+        crossfadeSeconds = clamped
+        saveAppConfig(AppConfigKeys.PLAYER_CROSSFADE_SECONDS, clamped.toString())
+    }
+
+    fun toggleShuffle() {
+        queueManager.toggleShuffle()
+        upNextQueue.captureShuffleCycle(queueManager.playedInCycleTrackIds)
+        preloader.cancel()
+        preloader.clearAudio()
+        queueManager.plannedNextTrack = null
+        queueManager.plannedNextTrack = calculateNextTrackCandidate()
+        schedulePreload()
+    }
+
+    fun setLoadingFlags(next: Boolean, prev: Boolean, play: Boolean) {
+        isNextLoading = next
+        isPrevLoading = prev
+        isPlayLoading = play
+    }
+
+    internal fun setLoadingFor(source: TrackPlaySource) = setLoadingFlags(
+        next = source == TrackPlaySource.NEXT,
+        prev = source == TrackPlaySource.PREV,
+        play = source == TrackPlaySource.PLAY,
+    )
+
+    fun resetLoadingFlags() {
+        isNextLoading = false
+        isPrevLoading = false
+        isPlayLoading = false
+    }
+
+    fun updateCurrentPlayingFilePath(path: String?) {
+        currentPlayingFilePath = path
+    }
+
+    fun stopPlayback() {
+        wasInterruptedBySystem = false
+        hasTriggeredAutoAdvance = false
+        playbackStartConfirmedTrackId = null
+        lastPrevClickTimestamp = 0L
+        playTrackJob?.cancel()
+        playTrackJob = null
+        isNextLoading = false
+        isPrevLoading = false
+        isPlayLoading = false
+        progressJob?.cancel()
+        audioPlayer.stop()
+        releasePlaybackWakeLock()
+        isPlaying = false
+        isPaused = false
+        trackId = null
+        albumId = null
+        positionMs = 0L
+        durationMs = 0L
+        trackTitle = ""
+        artistName = ""
+        bitrate = null
+        currentPlayingFilePath = null
+        currentPlayingSizeBytes = null
+        isCurrentTrackHQ = false
+        preloader.reset()
+        queueManager.clearAll()
+        systemMediaControls.clear()
+    }
+
+    fun seekTo(position: Long) {
+        val safePos = position.coerceAtLeast(0L)
+        lastSeekTimestamp = currentTimeMillis()
+        isSeeking = true
+        hasTriggeredAutoAdvance = false
+        try {
+            io.github.audiz.dsp.AudioVisualizer.resetTrackAudibility()
+        } catch (_: Throwable) {}
+        try {
+            audioPlayer.seekTo(safePos)
+            positionMs = safePos
+            systemMediaControls.updatePlaybackState(isPlaying, isPaused, safePos)
+        } catch (t: Throwable) {
+            println("PlaybackManager: Ошибка seekTo: ${t.message}")
+        } finally {
+            scope.launch {
+                delay(700)
+                if (currentTimeMillis() - lastSeekTimestamp >= 600) {
+                    isSeeking = false
+                }
+            }
+        }
+    }
+
+    fun togglePlayPause() {
+        // Флаги могут расходиться с железом (рассинхрон стейта): если плеер
+        // реально звучит — «переключить» всегда означает «пауза».
+        if ((isPlaying && !isPaused) || (!isPaused && audioPlayer.isPlaying())) pause() else play()
+    }
+
+    internal fun pause() {
+        wasInterruptedBySystem = false
+        if (!isPlaying || isPaused) {
+            // Защита от рассинхрона: флаги говорят «не играет», а железный
+            // плеер звучит. Ставим паузу по факту звука и чиним флаги.
+            if (!isPaused && audioPlayer.isPlaying()) {
+                positionMs = audioPlayer.getCurrentPositionMs()
+                audioPlayer.pause()
+                isPlaying = true
+                isPaused = true
+                systemMediaControls.updatePlaybackState(false, true, positionMs)
+            }
+            return
+        }
+        positionMs = audioPlayer.getCurrentPositionMs()
+        audioPlayer.pause()
+        isPaused = true
+        systemMediaControls.updatePlaybackState(false, true, positionMs)
+    }
+
+    internal fun play() {
+        wasInterruptedBySystem = false
+        if (isPlaying && !isPaused) return
+        if (isPaused) {
+            resumePausedPlayback()
+            return
+        }
+        if (isPlayLoading || isNextLoading || isPrevLoading) return
+        if (trackId == null) {
+            if (upNextQueue.state.pending.isNotEmpty()) {
+                playNextTrack(source = TrackPlaySource.PLAY)
+                return
+            }
+            waveBridge?.resumeOrLoadWave(true, TrackPlaySource.PLAY)
+        } else if (waveBridge?.isWaveMode == true && upNextQueue.state.current?.inserted != true &&
+            waveBridge.waveTracks.getOrNull(waveBridge.waveCurrentIndex)?.id == trackId) {
+            waveBridge.playWaveTrack(waveBridge.waveCurrentIndex, TrackPlaySource.PLAY)
+        } else {
+            isPlayLoading = true
+            playTrack(
+                targetTrackId = trackId!!,
+                targetTrackTitle = trackTitle,
+                targetArtistName = artistName,
+                targetAlbumId = albumId,
+                isManualSelection = false,
+                source = TrackPlaySource.PLAY,
+                queueSelection = upNextQueue.state.current?.inserted == true
+            )
+        }
+    }
+
+    private fun resumePausedPlayback() {
+        if (!audioPlayer.resume()) return
+        isPaused = false
+        systemMediaControls.updatePlaybackState(true, false, positionMs)
+        startProgressPolling()
+    }
+
+    /**
+     * 🎵 Установить начальный трек (для восстановления сессии при рестарте).
+     * Выставляет метаданные трека в плеере в состоянии готовности к запуску.
+     */
+    fun setInitialTrack(initial: FullTrackInfo) {
+        // Гонка восстановления сессии: восстановленный список (restoreTrackId)
+        // грузится фоном и может завершиться ПОСЛЕ того, как пользователь уже
+        // запустил другой трек. Затирать состояние плеера в этом случае
+        // нельзя: аудио продолжало играть, мини-плеер показывал чужой трек
+        // «на паузе», а пауза из шторки была мертва (guard isPlaying ниже).
+        if (isPlaying || isPaused || isPlayLoading || isNextLoading || isPrevLoading ||
+            playTrackJob?.isActive == true
+        ) return
+        val track = if (restoringUpNext) upNextQueue.state.current?.track ?: initial else initial
+        if (!restoringUpNext) upNextQueue.restoreOriginalTrack(initial)
+        trackId = track.id
+        trackTitle = track.title
+        artistName = track.artists.joinToString { it.name }.ifBlank { "Unknown Artist" }
+        albumId = track.albums.firstOrNull()?.id
+        durationMs = track.durationMs
+        positionMs = 0L
+        coverUri = track.coverUri
+        isPlaying = false
+        isPaused = false
+    }
+
+    internal fun refreshRestoredTrackMetadata(track: FullTrackInfo) {
+        if (trackId != track.id) return
+        // FckCensor: регистрируем контекст восстановленного трека для YTM-фолбэка
+        try { io.github.audiz.fckcensor.YtmFallback.registerTrack(track.id, track) } catch (_: Exception) {}
+        upNextQueue.restoreOriginalTrack(track)
+        if (track.durationMs > 0L) durationMs = track.durationMs
+        if (track.title.isNotBlank()) trackTitle = track.title
+        if (track.artists.isNotEmpty()) artistName = track.artists.joinToString { it.name }
+        albumId = track.albums.firstOrNull()?.id ?: albumId
+        coverUri = track.coverUri ?: coverUri
+        onTrackMetadataChanged?.invoke(track)
+        if (isPlaying || isPaused) {
+            systemMediaControls.updateMetadata(trackTitle, artistName, "", durationMs, trackId, coverUri,
+                isLiked = isTrackLiked?.invoke(trackId) == true)
+        }
+    }
+
+    fun sanitizeKeepSpaces(input: String): String = LocalTrackResolver.sanitizeKeepSpaces(input)
+
+    fun findTrackInfo(targetTrackId: String): FullTrackInfo? {
+        val cleanTarget = targetTrackId.removePrefix("local:")
+        fun matches(it: FullTrackInfo): Boolean {
+            return it.id == targetTrackId || it.realId == targetTrackId ||
+                   it.id.removePrefix("local:") == cleanTarget ||
+                   it.realId?.removePrefix("local:") == cleanTarget
+        }
+        return upNextQueue.findTrack(targetTrackId)
+            ?: queueSource.getLoadedTracks().firstOrNull(::matches)
+            ?: waveBridge?.waveTracks?.firstOrNull(::matches)
+            ?: queueSource.getSearchTracks().firstOrNull(::matches)
+    }
+
+    fun playTrack(
+        targetTrackId: String,
+        targetTrackTitle: String,
+        targetArtistName: String,
+        targetAlbumId: Long? = null,
+        targetCoverUri: String? = null,
+        isManualSelection: Boolean = true,
+        isWave: Boolean = false,
+        source: TrackPlaySource = TrackPlaySource.PLAY,
+        crossfadeMs: Long = 0L,
+        queueSelection: Boolean = false,
+        resumePositionMs: Long = 0L,
+    ) {
+        // FckCensor: регистрируем контекст для YTM-фолбэка
+        try { io.github.audiz.fckcensor.YtmFallback.registerTrack(targetTrackId, findTrackInfo(targetTrackId)) } catch (_: Exception) {}
+        // С этого момента и до onPlaybackStarted плеер может ещё играть
+        // предыдущий трек — подтверждение старта сбрасываем.
+        playbackStartConfirmedTrackId = null
+        if (isManualSelection) {
+            clearUpNextForSelection()
+            replacementRetryAttempts.remove(targetTrackId)
+        }
+        restoringUpNext = false
+        if (!isManualSelection && !queueSelection) {
+            val info = findTrackInfo(targetTrackId) ?: FullTrackInfo(id = targetTrackId, title = targetTrackTitle)
+            upNextQueue.normalTrackSelected(info)
+        }
+        if (crossfadeMs <= 0L) {
+            // Сброс флага автоперехода — только при ручном выборе трека.
+            // При автоматическом переходе флаг обязан оставаться взведённым,
+            // пока новый трек уверенно не заиграет (его снимает progress-poll
+            // после >2.5 сек воспроизведения): иначе поздний EOF предыдущего
+            // трека или повторный near-end триггер успевают выполнить ЛИШНИЙ
+            // переход вперёд — в списке пропускаются треки.
+            if (isManualSelection) hasTriggeredAutoAdvance = false
+            transitionLead.cancel()
+        }
+        isFallbackDownloading = false
+        wasInterruptedBySystem = false
+        progressJob?.cancel()
+        val effectiveCrossfade = if (crossfadeMs > 0L) {
+            crossfadeMs
+        } else {
+            0L
+        }
+        lastPrevClickTimestamp = 0L
+        coverUri = targetCoverUri ?: findTrackInfo(targetTrackId)?.coverUri
+        if (isManualSelection) {
+            val currentId = trackId
+            if (currentId != null && currentId != targetTrackId) {
+                queueManager.recordPlayed(currentId)
+                queueManager.clearForwardHistory()
+            }
+        }
+
+        playTrackJob?.cancel()
+        preloader.cancel()
+        io.github.audiz.dsp.AudioVisualizer.resetTrackAudibility()
+        preloader.keepOnlyFor(targetTrackId)
+        setLoadingFor(source)
+
+        var thisJob: Job? = null
+        thisJob = scope.launch {
+            val cleanArtist = targetArtistName.trim()
+            val cleanTitle = targetTrackTitle.trim()
+            val musicStoragePath = localTrackResolver.getMusicStoragePath()
+            val selectedQuality = getSelectedQuality()
+            var isStreamingStarted = false
+            try {
+                val resolvedAlbumId = targetAlbumId ?: findTrackInfo(targetTrackId)?.albums?.firstOrNull()?.id
+
+                val preloaded = preloadedAudio
+                val existingFilePath = withContext(DispatcherIO) {
+                    preloaded?.filePath?.takeIf {
+                        preloaded.trackId == targetTrackId && preloaded.quality == selectedQuality && localFileExists(it)
+                    } ?: localTrackResolver.findLocalTrackFile(targetTrackId, cleanArtist, cleanTitle, selectedQuality)
+                }
+
+                if (existingFilePath != null) {
+                    println("▶️ Играем с диска: $existingFilePath")
+                    isNextLoading = false
+                    isPrevLoading = false
+                    isPlayLoading = false
+                    trackId = targetTrackId
+                    albumId = resolvedAlbumId
+                    trackTitle = cleanTitle
+                    artistName = cleanArtist
+                    currentPlayingFilePath = existingFilePath
+                    currentPlayingSizeBytes = withContext(DispatcherIO) { getFileSize(existingFilePath).takeIf { it > 0 } }
+                    isCurrentTrackHQ = (selectedQuality == "2") && existingFilePath.contains("HQ", ignoreCase = true)
+                    val knownDuration = findTrackInfo(targetTrackId)?.durationMs?.takeIf { it > 0 } ?: 0L
+                    positionMs = resumePositionMs.coerceAtLeast(0L)
+                    durationMs = knownDuration
+                    audioPlayer.playFromFile(existingFilePath, effectiveCrossfade)
+                    if (durationMs <= 0L) {
+                        val playerDur = audioPlayer.getDurationMs()
+                        if (playerDur > 0L) {
+                            durationMs = playerDur
+                        } else {
+                            try {
+                                val localInfo = withContext(DispatcherIO) {
+                                    io.github.audiz.getTracksFromLocalPaths(listOf(existingFilePath)).firstOrNull()
+                                }
+                                if (localInfo != null && localInfo.durationMs > 0L) {
+                                    durationMs = localInfo.durationMs
+                                }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {}
+                        }
+                    }
+                    isPlaying = true
+                    isPaused = false
+                    releasePlaybackWakeLock()
+                    systemMediaControls.updateMetadata(
+                        cleanTitle,
+                        cleanArtist,
+                        "",
+                        durationMs,
+                        targetTrackId,
+                        coverUri,
+                        isLiked = isTrackLiked?.invoke(targetTrackId) == true
+                    )
+                    systemMediaControls.updatePlaybackState(true, false, 0L)
+                    onTrackStarted?.invoke(targetTrackId, cleanTitle, cleanArtist, coverUri, isWave, source)
+                    preloader.clearAudio()
+                    if (resumePositionMs > 0L) seekTo(resumePositionMs)
+                    startProgressPolling()
+                    planNextAndPreload()
+                    return@launch
+                }
+
+                // 2. Если трек локальный, но файла нет — не запрашиваем сеть
+                if (targetTrackId.startsWith("local:")) {
+                    onError("Локальный файл не найден на диске: ${targetTrackId.removePrefix("local:")}")
+                    skipFailedUpNext(targetTrackId)
+                    releasePlaybackWakeLock()
+                    isNextLoading = false
+                    isPrevLoading = false
+                    isPlayLoading = false
+                    return@launch
+                }
+
+                val isPreloadedInMemory = preloaded?.trackId == targetTrackId && preloaded.quality == selectedQuality && preloaded.audioData != null
+
+                if (!isPreloadedInMemory && LocalStreamProxy.isRunning()) {
+                    trackId = targetTrackId
+                    albumId = resolvedAlbumId
+                    trackTitle = cleanTitle
+                    artistName = cleanArtist
+                    val knownDuration = findTrackInfo(targetTrackId)?.durationMs?.takeIf { it > 0 } ?: 0L
+                    positionMs = resumePositionMs.coerceAtLeast(0L)
+                    durationMs = knownDuration
+                    bitrate = DownloadedAudioWriter.defaultBitrate(selectedQuality)
+                    isCurrentTrackHQ = (selectedQuality == "2")
+                    currentPlayingFilePath = null
+                    currentPlayingSizeBytes = null
+
+                    val streamUrl = LocalStreamProxy.getStreamUrl(
+                        trackId = targetTrackId,
+                        quality = selectedQuality,
+                        title = cleanTitle,
+                        artist = cleanArtist
+                    )
+                    println("⚡ [Стриминг] Мгновенный запуск потока через LocalStreamProxy: $streamUrl")
+                    isStreamingStarted = true
+                    audioPlayer.playFromUrl(streamUrl, effectiveCrossfade)
+
+                    isPlaying = true
+                    isPaused = false
+                    isNextLoading = false
+                    isPrevLoading = false
+                    isPlayLoading = false
+                    releasePlaybackWakeLock()
+                    systemMediaControls.updateMetadata(
+                        cleanTitle,
+                        cleanArtist,
+                        "",
+                        durationMs,
+                        targetTrackId,
+                        coverUri,
+                        isLiked = isTrackLiked?.invoke(targetTrackId) == true
+                    )
+                    systemMediaControls.updatePlaybackState(true, false, 0L)
+                    onTrackStarted?.invoke(targetTrackId, cleanTitle, cleanArtist, coverUri, isWave, source)
+                    if (resumePositionMs > 0L) seekTo(resumePositionMs)
+                    startProgressPolling()
+                    preloader.clearAudio()
+                    planNextAndPreload()
+                    return@launch
+                }
+
+                val audioData = if (isPreloadedInMemory) {
+                    println("⚡ [Предзагрузка] Используем готовое аудио из памяти для: $cleanTitle")
+                    preloaded.audioData
+                } else {
+                    repository.downloadTrackAudio(targetTrackId, quality = selectedQuality)
+                }
+                preloader.clearAudio()
+
+                trackId = targetTrackId
+                albumId = resolvedAlbumId
+                trackTitle = cleanTitle
+                artistName = cleanArtist
+                applyDownloadedAudioInfo(
+                    audioData, targetTrackId, selectedQuality, startPositionMs = resumePositionMs,
+                )
+
+                if (isRecordToDisk() && musicStoragePath.isNotBlank()) {
+                    val savedPath = audioWriter.save(targetTrackId, cleanTitle, cleanArtist, selectedQuality, audioData, coverUri)
+                    localTrackResolver.invalidateCache()
+                    onTrackSavedToDisk?.invoke()
+                    val resolvedFile = localTrackResolver.findLocalTrackFile(
+                        trackId = targetTrackId,
+                        artist = cleanArtist,
+                        title = cleanTitle,
+                        selectedQuality = selectedQuality
+                    ) ?: savedPath
+                    currentPlayingFilePath = resolvedFile
+                    audioPlayer.playFromFile(resolvedFile, effectiveCrossfade)
+                } else {
+                    println("💾 Record to disk выключен: воспроизводим трек без сохранения в библиотеку")
+                    currentPlayingFilePath = null
+                    audioPlayer.playFromBytes(audioData.result, effectiveCrossfade)
+                }
+
+                isPlaying = true
+                isPaused = false
+                isNextLoading = false
+                isPrevLoading = false
+                isPlayLoading = false
+                releasePlaybackWakeLock()
+                systemMediaControls.updateMetadata(
+                    cleanTitle,
+                    cleanArtist,
+                    "",
+                    durationMs,
+                    targetTrackId,
+                    coverUri,
+                    isLiked = isTrackLiked?.invoke(targetTrackId) == true
+                )
+                systemMediaControls.updatePlaybackState(true, false, 0L)
+                onTrackStarted?.invoke(targetTrackId, cleanTitle, cleanArtist, coverUri, isWave, source)
+                if (resumePositionMs > 0L) seekTo(resumePositionMs)
+                startProgressPolling()
+                planNextAndPreload()
+
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                releasePlaybackWakeLock()
+                isNextLoading = false
+                isPrevLoading = false
+                isPlayLoading = false
+                val errorMsg = e.message?.takeIf { it.isNotBlank() } ?: e::class.simpleName ?: "Неизвестная ошибка"
+                io.github.audiz.util.AppLogger.e("PlaybackManager", "Ошибка воспроизведения '$cleanTitle': $errorMsg", e)
+                onError("Ошибка воспроизведения: $errorMsg")
+                if (retryOriginalInsteadOfSkip(targetTrackId, cleanTitle)) return@launch
+                skipFailedUpNext(targetTrackId)
+            } finally {
+                if (!isStreamingStarted) {
+                    val currentJob = coroutineContext[Job]
+                    if (currentJob == null || !currentJob.isCancelled || playTrackJob === currentJob || playTrackJob === thisJob) {
+                        isNextLoading = false
+                        isPrevLoading = false
+                        isPlayLoading = false
+                    }
+                }
+            }
+        }
+        playTrackJob = thisJob
+    }
+
+    fun playTrackForceLQ(
+        targetTrackId: String,
+        targetTrackTitle: String,
+        targetArtistName: String,
+        source: TrackPlaySource = TrackPlaySource.PLAY
+    ) {
+        wasInterruptedBySystem = false
+        playbackStartConfirmedTrackId = null
+        playTrackJob?.cancel()
+        setLoadingFor(source)
+        var thisJob: Job? = null
+        thisJob = scope.launch {
+            val cleanArtist = targetArtistName.trim()
+            val cleanTitle = targetTrackTitle.trim()
+            val musicStoragePath = localTrackResolver.getMusicStoragePath()
+            try {
+                val existingFilePath = localTrackResolver.findLocalTrackFile(
+                    trackId = targetTrackId,
+                    artist = cleanArtist,
+                    title = cleanTitle,
+                    selectedQuality = "1"
+                )
+                val knownDuration = findTrackInfo(targetTrackId)?.durationMs?.takeIf { it > 0 } ?: 0L
+
+                if (existingFilePath != null) {
+                    println("▶️ Играем LQ с диска: $existingFilePath")
+                    isNextLoading = false
+                    isPrevLoading = false
+                    isPlayLoading = false
+                    trackId = targetTrackId
+                    trackTitle = cleanTitle
+                    artistName = cleanArtist
+                    currentPlayingFilePath = existingFilePath
+                    positionMs = 0L
+                    durationMs = knownDuration
+                    currentPlayingSizeBytes = getFileSize(existingFilePath).takeIf { it > 0 }
+                    bitrate = DownloadedAudioWriter.bitrateFromSize(currentPlayingSizeBytes, durationMs) ?: 192
+                    audioPlayer.playFromFile(existingFilePath)
+                    isPlaying = true
+                    isPaused = false
+                    releasePlaybackWakeLock()
+                    startProgressPolling()
+                    planNextAndPreload()
+                    return@launch
+                }
+
+                if (LocalStreamProxy.isRunning()) {
+                    trackId = targetTrackId
+                    trackTitle = cleanTitle
+                    artistName = cleanArtist
+                    positionMs = 0L
+                    durationMs = knownDuration
+                    bitrate = 192
+                    isCurrentTrackHQ = false
+                    currentPlayingFilePath = null
+                    currentPlayingSizeBytes = null
+
+                    val streamUrl = LocalStreamProxy.getStreamUrl(
+                        trackId = targetTrackId,
+                        quality = "1",
+                        title = cleanTitle,
+                        artist = cleanArtist
+                    )
+                    println("⚡ [Стриминг LQ] Запуск потока через LocalStreamProxy: $streamUrl")
+                    audioPlayer.playFromUrl(streamUrl)
+
+                    val resolvedCoverUri = findTrackInfo(targetTrackId)?.coverUri
+                    coverUri = resolvedCoverUri
+                    val isWave = waveBridge?.isWaveMode == true
+
+                    isPlaying = true
+                    isPaused = false
+                    isNextLoading = false
+                    isPrevLoading = false
+                    isPlayLoading = false
+                    releasePlaybackWakeLock()
+                    systemMediaControls.updateMetadata(
+                        cleanTitle,
+                        cleanArtist,
+                        "",
+                        durationMs,
+                        targetTrackId,
+                        resolvedCoverUri,
+                        isLiked = isTrackLiked?.invoke(targetTrackId) == true
+                    )
+                    systemMediaControls.updatePlaybackState(true, false, 0L)
+                    onTrackStarted?.invoke(targetTrackId, cleanTitle, cleanArtist, resolvedCoverUri, isWave, source)
+                    startProgressPolling()
+                    preloader.clearAudio()
+                    planNextAndPreload()
+                    return@launch
+                }
+
+                println("📥 Скачиваем LQ трек...")
+                val audioData = repository.downloadTrackAudio(targetTrackId, quality = "1")
+
+                trackId = targetTrackId
+                trackTitle = cleanTitle
+                artistName = cleanArtist
+                applyDownloadedAudioInfo(audioData, targetTrackId, quality = "1")
+
+                if (isRecordToDisk() && musicStoragePath.isNotBlank()) {
+                    val savedPath = audioWriter.save(targetTrackId, cleanTitle, cleanArtist, "1", audioData, coverUri)
+                    onTrackSavedToDisk?.invoke()
+                    val resolvedFile = localTrackResolver.findLocalTrackFile(
+                        trackId = targetTrackId,
+                        artist = cleanArtist,
+                        title = cleanTitle,
+                        selectedQuality = "1"
+                    ) ?: savedPath
+                    currentPlayingFilePath = resolvedFile
+                    audioPlayer.playFromFile(resolvedFile)
+                } else {
+                    currentPlayingFilePath = null
+                    audioPlayer.playFromBytes(audioData.result)
+                }
+
+                isPlaying = true
+                isPaused = false
+                isNextLoading = false
+                isPrevLoading = false
+                isPlayLoading = false
+                releasePlaybackWakeLock()
+                startProgressPolling()
+                planNextAndPreload()
+
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                releasePlaybackWakeLock()
+                isNextLoading = false
+                isPrevLoading = false
+                isPlayLoading = false
+                io.github.audiz.util.AppLogger.e("PlaybackManager", "Ошибка LQ fallback: ${e.message}", e)
+                onError("Ошибка LQ fallback: ${e.message}")
+            } finally {
+                val currentJob = coroutineContext[Job]
+                if (currentJob == null || !currentJob.isCancelled || playTrackJob === currentJob || playTrackJob === thisJob) {
+                    isNextLoading = false
+                    isPrevLoading = false
+                    isPlayLoading = false
+                }
+            }
+        }
+        playTrackJob = thisJob
+    }
+
+    /** Медленная подготовка — не EOF и не основание переключать очередь. */
+    internal fun onSlowPlaybackStartDetected() {
+        println("PlaybackManager: Запуск занимает больше 12 секунд; ждём результат плеера без автоперехода")
+    }
+
+    internal fun shouldRecoverUnconfirmedStart(checksWithoutPlaying: Int, fallbackDownloading: Boolean): Boolean =
+        checksWithoutPlaying >= 240 && !fallbackDownloading // 60 секунд; прямой fallback не прерываем
+
+    private fun startProgressPolling() {
+        // Трек успешно запустился — сбрасываем счётчик повторов резолва
+        trackId?.let { replacementRetryAttempts.remove(it) }
+        progressJob?.cancel()
+        trackStartSystemTime = currentTimeMillis()
+        progressJob = scope.launch {
+            var hasStartedPlaying = false
+            var checksWithoutPlaying = 0
+
+            while (true) {
+                delay(250)
+                val isAudioPlaying = audioPlayer.isPlaying()
+                // Переходное окно: слышно ещё ПРЕДЫДУЩИЙ трек (новый готовится),
+                // поэтому позиция/длительность плеера относятся не к этому треку.
+                val startConfirmed = playbackStartConfirmedTrackId != null &&
+                    playbackStartConfirmedTrackId == trackId
+
+                if (isAudioPlaying && !startConfirmed) {
+                    // Чужая позиция не должна ни сбрасывать флаг автоперехода,
+                    // ни попадать в near-end окно этого трека — пропускаем тик.
+                    continue
+                }
+
+                if (isAudioPlaying) {
+                    hasStartedPlaying = true
+                    checksWithoutPlaying = 0
+                    positionMs = audioPlayer.getCurrentPositionMs()
+                    if (positionMs > 0L) transitionLead.onAudioAdvancing()
+                    val audioDur = audioPlayer.getDurationMs()
+                    if (audioDur > 0 && durationMs != audioDur) {
+                        durationMs = audioDur
+                        trackId?.let { id ->
+                            findTrackInfo(id)?.copy(durationMs = audioDur)?.let { onTrackMetadataChanged?.invoke(it) }
+                        }
+                        systemMediaControls.updateMetadata(
+                            title = trackTitle,
+                            artist = artistName,
+                            album = "",
+                            durationMs = durationMs,
+                            trackId = trackId,
+                            coverUri = coverUri,
+                            isLiked = isTrackLiked?.invoke(trackId) == true
+                        )
+                    }
+
+                    systemMediaControls.updatePlaybackState(true, false, positionMs)
+
+                    val totalDur = if (durationMs > 0) durationMs else audioDur
+                    val playedSinceStartMs = currentTimeMillis() - trackStartSystemTime
+
+                    if ((bitrate == null || bitrate == 0) && durationMs > 0) {
+                        val sizeBytes = currentPlayingSizeBytes
+                            ?: currentPlayingFilePath?.let { getFileSize(it) }?.takeIf { it > 0 }
+                        if (sizeBytes != null && sizeBytes > 0) {
+                            val calculated = ((sizeBytes * 8) / durationMs).toInt()
+                            if (calculated > 0) {
+                                bitrate = calculated
+                            }
+                        }
+                        if (bitrate == null || bitrate == 0) {
+                            bitrate = if (isCurrentTrackHQ) 320 else 192
+                        }
+                    }
+
+                    val crossfadeMs = crossfadeSeconds * 1000L
+                    val maxAllowedCrossfade = (totalDur * 0.35f).toLong()
+                    val effectiveCrossfadeMs = effectiveCrossfadeMs(totalDur)
+                    val isNextLocal = isNextTrackLocal()
+                    val isNextPreloaded = isNextTrackPreloaded()
+
+                    val leadHeadroomMs = transitionLead.leadMs(
+                        hasCrossfade = crossfadeMs > 0L,
+                        isNextLocal = isNextLocal,
+                        isNextPreloaded = isNextPreloaded
+                    )
+                    val triggerThresholdMs = if (crossfadeMs > 0L) {
+                        (effectiveCrossfadeMs + leadHeadroomMs).coerceAtMost(maxAllowedCrossfade + leadHeadroomMs).coerceAtMost((totalDur * 0.45f).toLong())
+                    } else {
+                        leadHeadroomMs
+                    }
+                    audioPlayer.updateNearEndThreshold(triggerThresholdMs, totalDur)
+
+                    // Обнаружение тишины в хвосте трека (активно как при радио-кроссфейде, так и без него)
+                    val isSilenceAtTail = io.github.audiz.dsp.AudioVisualizer.isSilenceDetectedInTail(positionMs, totalDur)
+                    val isNearTrackEnd = if (crossfadeMs > 0L) {
+                        positionMs >= (totalDur - triggerThresholdMs)
+                    } else {
+                        false
+                    }
+
+                    if (!hasTriggeredAutoAdvance && !isSeeking && totalDur > 6000L && playedSinceStartMs > 3000L && (isNearTrackEnd || isSilenceAtTail)) {
+                        hasTriggeredAutoAdvance = true
+                        if (effectiveCrossfadeMs > 0L) {
+                            transitionLead.onTransitionRequested(isNextLocal, isNextPreloaded)
+                        }
+                        println("PlaybackManager: 📻 Автопереключение на следующий трек (кроссфейд: ${effectiveCrossfadeMs}мс, позиция: $positionMs / $totalDur мс, тишина: $isSilenceAtTail)")
+                        advanceAfterTrackEnd(crossfadeMs = effectiveCrossfadeMs)
+                    }
+                } else if (!isPaused && isPlaying) {
+                    if (isSeeking) {
+                        continue
+                    }
+                    if (!hasStartedPlaying) {
+                        checksWithoutPlaying++
+                        if (checksWithoutPlaying == 48) onSlowPlaybackStartDetected()
+                        // До первого onPlaybackStarted нельзя считать молчание
+                        // доказательством неудачи: подготовка и резолв источника
+                        // ещё идут. Фатальный сбой придёт через onError, успешный
+                        // старт — через onPlaybackStarted. Автопереход отсюда
+                        // запрещён, иначе медленный первый запуск пропускает трек.
+                        if (shouldRecoverUnconfirmedStart(checksWithoutPlaying, isFallbackDownloading)) {
+                            println("PlaybackManager: Источник не подготовился за 60 секунд -> штатное восстановление без EOF")
+                            handlePlaybackError("Таймаут подготовки аудиопотока")
+                            break
+                        }
+                        continue
+                    }
+
+                    // Трек уже играл, но временно не играет (буферизация, системная пауза или естественный конец)
+                    val currentPos = audioPlayer.getCurrentPositionMs()
+                    val totalDur = if (durationMs > 0) durationMs else audioPlayer.getDurationMs()
+                    val nearEndThreshold = if (crossfadeSeconds > 0) ((crossfadeSeconds * 1000L) + 3000L).coerceAtMost((totalDur * 0.45f).toLong()) else 3500L
+                    val isNearEnd = totalDur > 0 && (currentPos >= (totalDur - nearEndThreshold) || (totalDur > 10000L && currentPos >= totalDur * 0.95f))
+
+                    val timeSinceStart = currentTimeMillis() - trackStartSystemTime
+                    if (isNearEnd && timeSinceStart > 3000L) {
+                        println("PlaybackManager: Трек завершился около конца ($currentPos / $totalDur мс)")
+                        if (!hasTriggeredAutoAdvance) {
+                            handleTrackFinished(isNaturalCompletion = true)
+                        }
+                        break
+                    }
+
+                    checksWithoutPlaying++
+                    if (checksWithoutPlaying < 12) { // даем 3 секунды на буферизацию
+                        continue
+                    }
+
+                    // Если через 3 секунды плеер все еще не играет и пауза не была нажата пользователем:
+                    // Синхронизируем стейт с реальным состоянием аудиоустройства (звонок, отключение BT)
+                    if (!audioPlayer.isPlaying()) {
+                        println("PlaybackManager: Воспроизведение остановлено в середине трека -> синхронизируем паузу")
+                        positionMs = currentPos
+                        isPaused = true
+                        systemMediaControls.updatePlaybackState(isPlaying = false, isPaused = true, positionMs)
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    private var isFallbackDownloading = false
+
+    private suspend fun handlePlaybackError(errorMsg: String) {
+        println("PlaybackManager: ⚠️ Ошибка воспроизведения: $errorMsg (trackId=$trackId, currentPlayingFilePath=$currentPlayingFilePath)")
+        val currentId = trackId
+        val currentTitle = trackTitle
+        val currentArtist = artistName
+        val failurePositionMs = positionMs.coerceAtLeast(0L)
+
+        if (currentId != null && !currentId.startsWith("local:") && currentPlayingFilePath == null && !isFallbackDownloading) {
+            println("PlaybackManager: 🔄 Потоковое воспроизведение не удалось. Переключаемся на прямое скачивание для трека $currentTitle ($currentId)...")
+            isFallbackDownloading = true
+            playbackStartConfirmedTrackId = null
+            try {
+                // Если играла ЗАМЕНА (расцензуренный трек) — она только что
+                // умерла в плеере: помечаем источник мёртвым и инвалидируем
+                // кэш ДО скачивания, иначе фолбэк скачает ТОТ ЖЕ битый поток
+                // из закэшированной меты и упадёт повторно.
+                runCatching {
+                    if (io.github.audiz.fckcensor.YtmFallback.isReplaced(currentId)) {
+                        io.github.audiz.fckcensor.YtmFallback.noteSourceFailure(currentId)
+                        io.github.audiz.fckcensor.YtmFallback.invalidate(currentId)
+                    }
+                }
+                val selectedQuality = getSelectedQuality()
+                val audioData = repository.downloadTrackAudio(currentId, quality = selectedQuality)
+
+                if (trackId != currentId) {
+                    println("PlaybackManager: Трек сменился во время фоллбэк-скачивания ($currentId -> $trackId), отменяем воспроизведение")
+                    return
+                }
+
+                val cleanTitle = currentTitle.trim()
+                val cleanArtist = currentArtist.trim()
+                applyDownloadedAudioInfo(
+                    audioData, currentId, selectedQuality, startPositionMs = failurePositionMs,
+                )
+
+                if (isRecordToDisk()) {
+                    val filePath = audioWriter.save(currentId, cleanTitle, cleanArtist, selectedQuality, audioData, coverUri)
+                    onTrackSavedToDisk?.invoke()
+                    currentPlayingFilePath = filePath
+                    audioPlayer.playFromFile(filePath, 0L)
+                } else {
+                    currentPlayingFilePath = null
+                    audioPlayer.playFromBytes(audioData.result, 0L)
+                }
+
+                isPlaying = true
+                isPaused = false
+                isNextLoading = false
+                isPrevLoading = false
+                isPlayLoading = false
+                releasePlaybackWakeLock()
+                systemMediaControls.updateMetadata(
+                    cleanTitle,
+                    cleanArtist,
+                    "",
+                    durationMs,
+                    currentId,
+                    coverUri,
+                    isLiked = isTrackLiked?.invoke(currentId) == true
+                )
+                systemMediaControls.updatePlaybackState(true, false, failurePositionMs)
+                if (failurePositionMs > 0L) seekTo(failurePositionMs)
+                startProgressPolling()
+                planNextAndPreload()
+                return
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                println("PlaybackManager: ❌ Прямое скачивание после ошибки стриминга завершилось ошибкой: ${e.message}")
+            } finally {
+                isFallbackDownloading = false
+            }
+        }
+
+        isNextLoading = false
+        isPrevLoading = false
+        isPlayLoading = false
+        isPlaying = false
+        isPaused = false
+        releasePlaybackWakeLock()
+        val fullError = "Ошибка воспроизведения: $errorMsg"
+        io.github.audiz.util.AppLogger.e("PlaybackManager", fullError)
+        onError(fullError)
+        val failedId = trackId
+        if (failedId != null && retryOriginalInsteadOfSkip(failedId, trackTitle)) return
+        failedId?.let { skipFailedUpNext(it) }
+    }
+
+    fun handleTrackFinished(isNaturalCompletion: Boolean = false) {
+        // Контекст захватывается СИНХРОННО в потоке вызова: корутина может
+        // выполниться уже после того, как плеер переключился на новый трек.
+        val prevId = trackId
+        val prevTitle = trackTitle
+        val prevArtist = artistName
+        val failurePositionMs = positionMs.coerceAtLeast(0L)
+        val wasAutoTriggered = hasTriggeredAutoAdvance
+        // Флаг взводится немедленно: иначе дублирующее событие (OnCompletion
+        // плеера + near-end срабатывание progress-poll в том же тике) проходит
+        // проверку на стороне вызова до старта корутины, и оба обработчика
+        // делают переход вперёд — трек(и) в очереди пропускаются.
+        hasTriggeredAutoAdvance = true
+        scope.launch {
+            if (!isPlaying && !isNaturalCompletion) return@launch
+            if (isSeeking) return@launch
+            // Устаревшее событие: воспроизведение уже переключено на другой
+            // трек (например, поздний EOF предыдущего трека, пришедший после
+            // автоперехода) — повторный переход выполнять нельзя.
+            if (prevId == null || trackId != prevId) return@launch
+
+            acquirePlaybackWakeLock()
+
+            progressJob?.cancel()
+            isPlaying = false
+            trackId = null
+            playbackStartConfirmedTrackId = null
+            positionMs = if (isNaturalCompletion) durationMs else failurePositionMs
+
+            run {
+                if (isNaturalCompletion) {
+                    if (LocalStreamProxy.isRunning()) {
+                        LocalStreamProxy.onTrackCompleted(prevId, if (isCurrentTrackHQ) "2" else "1")
+                    }
+                    val naturalCrossfadeMs = if (wasAutoTriggered) {
+                        (crossfadeSeconds * 1000L).takeIf { it > 0L } ?: 0L
+                    } else {
+                        0L // Если трек физически уже завершился (EOF) до автоперехода — играем следующий сразу на 100% громкости
+                    }
+                    advanceAfterTrackEnd(prevId, naturalCrossfadeMs)
+                } else {
+                    if (upNextQueue.state.current?.inserted == true) {
+                        onError("Не удалось воспроизвести трек очереди: $prevTitle")
+                        if (retryOriginalInsteadOfSkip(prevId, prevTitle, failurePositionMs)) return@launch
+                        skipFailedUpNext(prevId)
+                        return@launch
+                    }
+                    println("⚠️ Трек упал или не смог запуститься.")
+                    if (prevId.startsWith("local:")) {
+                        onError("Ошибка: не удалось воспроизвести локальный файл.")
+                        playNextTrack(prevId, source = TrackPlaySource.PLAY, crossfadeMs = 0L)
+                    } else if (isCurrentTrackHQ) {
+                        println("♻️ Fallback: Пытаемся скачать и воспроизвести LQ версию...")
+                        isCurrentTrackHQ = false
+                        playTrackForceLQ(prevId, prevTitle, prevArtist, source = TrackPlaySource.PLAY)
+                    } else {
+                        onError("Ошибка: не удалось воспроизвести трек даже в LQ.")
+                        if (retryOriginalInsteadOfSkip(prevId, prevTitle, failurePositionMs)) return@launch
+                        advanceAfterTrackEnd(prevId, 0L, finished = false)
+                    }
+                }
+            }
+        }
+    }
+
+    fun playNextTrack(currentId: String? = trackId, source: TrackPlaySource = TrackPlaySource.NEXT, crossfadeMs: Long = 0L) {
+        lastPrevClickTimestamp = 0L
+        if (source == TrackPlaySource.NEXT) setLoadingFor(source)
+        when (val target = navigator.resolveNext(currentId ?: trackId)) {
+            is NavigationTarget.UpNext -> playUpNextTrack(target.track, source, crossfadeMs)
+            NavigationTarget.Wave -> waveBridge?.playNextWaveTrack(crossfadeMs, source)
+            is NavigationTarget.Track -> playNavigationTrack(target, source, crossfadeMs)
+            is NavigationTarget.LoadMoreAfter -> loadMoreAndPlayNext(target.currentIndex, source, crossfadeMs)
+            NavigationTarget.WaveFallback -> waveBridge?.playNextWaveTrack(source = source)
+            NavigationTarget.None -> isNextLoading = false
+        }
+    }
+
+    /** Последний трек списка: догружаем следующую страницу, иначе начинаем список заново. */
+    private fun loadMoreAndPlayNext(currentIndex: Int, source: TrackPlaySource, crossfadeMs: Long) {
+        if (source == TrackPlaySource.NEXT) isNextLoading = true
+        scope.launch {
+            try {
+                val loaded = queueSource.loadMoreTracks()
+                val updatedTracks = queueSource.getLoadedTracks()
+                if (loaded && currentIndex + 1 < updatedTracks.size) {
+                    playNavigationTrack(updatedTracks[currentIndex + 1], source, crossfadeMs)
+                    return@launch
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                println("PlaybackManager: Ошибка догрузки следующей страницы: ${e.message}")
+                if (source == TrackPlaySource.NEXT) isNextLoading = false
+            }
+            val firstTrack = queueSource.getLoadedTracks().firstOrNull()
+            if (firstTrack != null) {
+                playNavigationTrack(firstTrack, source, crossfadeMs)
+            } else if (source == TrackPlaySource.NEXT) {
+                isNextLoading = false
+            }
+        }
+    }
+
+    private fun playNavigationTrack(track: FullTrackInfo, source: TrackPlaySource, crossfadeMs: Long) =
+        playNavigationTrack(NavigationTarget.Track(track, track.albums.firstOrNull()?.id), source, crossfadeMs)
+
+    private fun playNavigationTrack(target: NavigationTarget.Track, source: TrackPlaySource, crossfadeMs: Long = 0L) {
+        playTrack(
+            targetTrackId = target.track.id,
+            targetTrackTitle = target.track.title,
+            targetArtistName = target.track.artists.joinToString { it.name },
+            targetAlbumId = target.albumId,
+            isManualSelection = false,
+            source = source,
+            crossfadeMs = crossfadeMs
+        )
+    }
+
+    /**
+     * Переход к предыдущему треку в очереди (или перезапуск текущего, если прошло > 5 сек)
+     */
+    fun playPrevTrack(currentId: String? = trackId, source: TrackPlaySource = TrackPlaySource.PREV) {
+        try {
+            val now = currentTimeMillis()
+            val currentPos = if (positionMs > 0L) positionMs else audioPlayer.getCurrentPositionMs()
+            val timeSinceLastPrev = now - lastPrevClickTimestamp
+
+            if (trackId != null && currentPos > PREV_RESTART_THRESHOLD_MS && timeSinceLastPrev > PREV_DOUBLE_CLICK_WINDOW_MS) {
+                println("PlaybackManager: ⏮ Трек играет $currentPos мс (> 5 сек) -> перезапуск с начала")
+                lastPrevClickTimestamp = now
+                seekTo(0L)
+                if (isPaused) {
+                    resumePausedPlayback()
+                } else if (!isPlaying) {
+                    togglePlayPause()
+                }
+                return
+            }
+
+            lastPrevClickTimestamp = 0L
+
+            if (source == TrackPlaySource.PREV) setLoadingFor(source)
+            when (val target = navigator.resolvePrevious(currentId ?: trackId)) {
+                is NavigationTarget.UpNext -> playUpNextTrack(target.track, source)
+                NavigationTarget.Wave, NavigationTarget.WaveFallback -> waveBridge?.playPrevWaveTrack()
+                is NavigationTarget.Track -> playNavigationTrack(target, source)
+                is NavigationTarget.LoadMoreAfter, NavigationTarget.None -> isPrevLoading = false
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            io.github.audiz.util.AppLogger.e("PlaybackManager", "Ошибка playPrevTrack: ${t.message}", t)
+            isPrevLoading = false
+        }
+    }
+
+    /**
+     * ⏭ Вычислить кандидата на следующий трек в очереди с учетом приоритетов:
+     * 1. Очередь «Далее»
+     * 2. Моя Волна (getNextWaveTrack)
+     * 3. История перемотки вперед (forwardHistory)
+     * 4. Текущий список треков (loadedTracks) со случайным (Shuffle) или последовательным порядком
+     * 5. Результаты поиска (searchTracks)
+     */
+    fun calculateNextTrackCandidate(): FullTrackInfo? = navigator.calculateNextTrackCandidate(trackId)
+
+    /** Следующий трек запустится без сети: файл на диске или аудио уже в памяти. */
+    private fun isNextTrackLocal(): Boolean =
+        preloader.isLocallyAvailable(queueManager.plannedNextTrack, allowDiskLookup = currentPlayingFilePath != null)
+
+    private fun isNextTrackPreloaded(): Boolean = preloader.isPreloaded(queueManager.plannedNextTrack?.id)
+
+    fun schedulePreload() = preloader.schedule(plannedNextTrack)
+
+    private fun planNextAndPreload() {
+        queueManager.plannedNextTrack = calculateNextTrackCandidate()
+        schedulePreload()
+    }
+
+    internal fun applyDownloadedAudioInfo(
+        audio: DownloadedTrackAudio,
+        forTrackId: String,
+        quality: String,
+        startPositionMs: Long = 0L,
+    ) {
+        positionMs = startPositionMs.coerceAtLeast(0L)
+        durationMs = findTrackInfo(forTrackId)?.durationMs?.takeIf { it > 0 } ?: 0L
+        currentPlayingSizeBytes = audio.result.size.toLong()
+        bitrate = DownloadedAudioWriter.resolveBitrate(audio, durationMs) ?: DownloadedAudioWriter.defaultBitrate(quality)
+        isCurrentTrackHQ = (quality == "2")
+    }
+
+    /** Длительность кроссфейда с учётом ограничения в 35% длины трека. */
+    private fun effectiveCrossfadeMs(totalDurationMs: Long): Long {
+        val crossfadeMs = crossfadeSeconds * 1000L
+        return if (crossfadeMs > 0L) minOf(crossfadeMs, (totalDurationMs * 0.35f).toLong()) else 0L
+    }
+
+    fun onQueueUpdated() {
+        val candidate = calculateNextTrackCandidate()
+        if (candidate?.id != plannedNextTrack?.id) {
+            plannedNextTrack = candidate
+            schedulePreload()
+        }
+    }
+
+    fun release() {
+        preloader.reset()
+        plannedNextTrack = null
+        playTrackJob?.cancel()
+        progressJob?.cancel()
+        audioPlayer.release()
+        systemMediaControls.release()
+        LocalStreamProxy.stop()
+    }
+}

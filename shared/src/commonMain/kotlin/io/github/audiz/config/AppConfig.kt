@@ -1,0 +1,72 @@
+package io.github.audiz
+
+object AppConfigKeys {
+    const val STAR_PROMPT_STATE = "star_prompt_state"
+    // Preserve the mode selected before switching to the bundled database.
+    const val AI_FILTER_MODE = "slopless_mode"
+    const val FCK_CENSOR_CONTROL = "fck_censor_control"
+    const val FCK_SOURCE_OVERRIDES = "fck_source_overrides"
+    const val DZ_LIKES = "dz_likes"
+    const val DZ_ARL = "dz_arl"
+    const val YTM_LIKES = "ytm_likes"
+
+    /** Лайки «Торрент»: треки/исполнители/альбомы с торрента (отдельная вкладка). */
+    const val TORRENT_LIKES = "torrent_likes"
+    const val YTM_COOKIE = "ytm_cookie"
+    const val RUTRACKER_COOKIE = "rutracker_cookie"
+    const val RUTRACKER_USER_AGENT = "rutracker_user_agent"
+    const val YTM_ACCESS_TOKEN = "ytm_access_token"
+    const val YTM_REFRESH_TOKEN = "ytm_refresh_token"
+    const val YTM_TOKEN_EXPIRES_AT = "ytm_token_expires_at"
+    const val YTM_RESOLVE_CACHE = "ytm_resolve_cache"
+    const val FCK_LIST_CACHE = "fck_list_cache_v1"
+    const val YM_LIBERTY_LIST_CACHE = "ym_liberty_list_cache_v1"
+    const val BACKGROUND_PATTERN = "background_pattern"
+    const val DOWNLOAD_QUALITY = "download_quality"
+    const val APP_THEME = "app_theme"
+    const val ACCENT_COLOR = "accent_color"
+    const val UI_MODE = "ui_mode"
+    const val RECORD_TO_DISK = "record_to_disk"
+    const val MUSIC_STORAGE_PATH = "music_storage_path"
+    const val PLAYER_VOLUME = "player_volume"
+    const val PLAYER_CROSSFADE_SECONDS = "player_crossfade_seconds"
+    const val VISUALIZER_LATENCY_MS = "visualizer_latency_ms"
+    const val EQ_ENABLED = "eq_enabled"
+    const val EQ_HPF = "eq_hpf"
+    const val EQ_LPF = "eq_lpf"
+    const val EQ_PRESET = "eq_preset"
+    const val SESSION_COOKIE = "session_cookie"
+    const val KNOWN_LATEST_VERSION = "known_latest_version"
+    const val KNOWN_LATEST_RELEASE_URL = "known_latest_release_url"
+    const val LAST_UPDATE_CHECK_AT = "last_update_check_at"
+    const val RECENT_THEMATIC_WAVES = "recent_thematic_waves"
+    const val LAST_WAVE_STYLE = "last_wave_style"
+    const val WAVE_LOOP_PROTECTION = "wave_loop_protection"
+    const val WAVE_LOOP_HISTORY_LIMIT = "wave_loop_history_limit"
+    const val CUSTOM_LOCAL_SOURCES = "custom_local_sources"
+    const val LAST_PLAYBACK_SESSION = "last_playback_session"
+    const val STARTUP_RECOVERY_PENDING = "startup_recovery_pending"
+    const val STARTUP_RECOVERY_CRASHES = "startup_recovery_crashes"
+    const val UI_WATCHDOG_ENABLED = "ui_watchdog_enabled"
+    const val YAMSYNC_DEVICE_TOKEN = "yamsync_device_token"
+    const val YAMSYNC_KNOWN_DEVICES = "yamsync_known_devices"
+    const val PLAYER_UP_NEXT = "player_up_next"
+    const val PLAYER_SHUFFLE = "player_shuffle"
+    const val MOBILE_PLAYER_EXPANDED = "mobile_player_expanded"
+    const val TRACKS_LIST_VISIBLE = "tracks_list_visible"
+    const val SHOW_PLAYLISTS_DIALOG = "show_playlists_dialog"
+    const val EXPANDED_PLAYLIST_ID = "expanded_playlist_id"
+    const val LAST_ADD_TO_PLAYLIST_TAB = "last_add_to_playlist_tab"
+    const val WINDOW_WIDTH = "window_width"
+    const val WINDOW_HEIGHT = "window_height"
+    const val WINDOW_IS_MAXIMIZED = "window_is_maximized"
+
+    fun eqBand(index: Int): String = "eq_band_$index"
+}
+
+expect fun saveFilePlatformSpecific(bytes: ByteArray, fileName: String)
+expect fun saveSessionToken(token: String)
+expect fun loadSavedSessionToken(): String?
+expect fun saveAppConfig(key: String, value: String)
+expect fun loadAppConfig(key: String): String?
+expect fun getFileSize(filePath: String): Long

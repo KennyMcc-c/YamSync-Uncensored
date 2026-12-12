@@ -1,0 +1,92 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <!-- jlibtorrent декларирует minSdk 26, но на 24–25 работает (native libtorrent) — не даём мерджеру поднять minSdk приложения -->
+    <uses-sdk tools:overrideLibrary="com.frostwire.jlibtorrent" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Разрешение для работы эквалайзера/спектроанализатора Visualizer на сессии аудиоплеера -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Разрешения на доступ к медиафайлам и хранилищу на разных версиях Android -->
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" tools:ignore="ScopedStorage" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+    <!-- Разрешение для сканирования QR-кода синхронизации камерой -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <application
+
+            android:allowBackup="true"
+            android:label="YamSync"
+            android:icon="@mipmap/ic_launcher"
+            android:roundIcon="@mipmap/ic_launcher_round"
+            android:supportsRtl="true"
+            android:theme="@android:style/Theme.Material.NoActionBar"
+            android:requestLegacyExternalStorage="true"
+            android:usesCleartextTraffic="true">
+
+        <activity
+                android:name="io.github.audiz.android.MainActivity"
+                android:exported="true"
+                android:launchMode="singleTop">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+
+            <!-- 🔗 Deep Link: yamsync://track/... -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="yamsync" />
+            </intent-filter>
+
+            <!-- 🔗 Универсальные ссылки: https://music.yandex.ru/track/... -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="music.yandex.ru" android:pathPrefix="/track" />
+                <data android:scheme="https" android:host="music.yandex.ru" android:pathPrefix="/album" />
+            </intent-filter>
+
+            <!-- 🧲 FckCensor: magnet-ссылки из браузера (торрент-плеер) -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="magnet" />
+            </intent-filter>
+
+            <!-- 🧲 FckCensor: .torrent-файлы из файлового менеджера -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/x-bittorrent" />
+            </intent-filter>
+        </activity>
+
+        <!-- 📤 FileProvider для отправки аудиофайлов в мессенджеры -->
+        <provider
+                android:name="androidx.core.content.FileProvider"
+                android:authorities="${applicationId}.fileprovider"
+                android:exported="false"
+                android:grantUriPermissions="true">
+            <meta-data
+                    android:name="android.support.FILE_PROVIDER_PATHS"
+                    android:resource="@xml/file_paths" />
+        </provider>
+
+        <service
+                android:name="io.github.audiz.MediaPlaybackService"
+                android:foregroundServiceType="mediaPlayback"
+                android:exported="false" />
+
+    </application>
+</manifest>
