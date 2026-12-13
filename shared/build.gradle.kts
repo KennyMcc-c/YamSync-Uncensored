@@ -9,7 +9,9 @@ plugins {
 kotlin {
     applyDefaultHierarchyTemplate()
     jvm()
-    androidTarget()
+    androidTarget {
+        compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_21)
+    }
 
     listOf(
         iosArm64(),
@@ -87,16 +89,22 @@ kotlin {
                 // Торрент-стриминг «с торрента»: libtorrent 2.1 (frostwire),
                 // все ABI в одном AAR. R8-правила внутри AAR (minify выключен, но на будущее).
                 implementation("com.frostwire:jlibtorrent-android:2.1.3.1")
+                implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
+                implementation("org.jsoup:jsoup:1.24.1")
             }
         }
     }
 }
 
 android {
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_21
+        targetCompatibility = JavaVersion.VERSION_21
+    }
     namespace = "io.github.audiz.shared"
     compileSdk = 35
     defaultConfig {
-        minSdk = 24
+        minSdk = 26
     }
 
     sourceSets {

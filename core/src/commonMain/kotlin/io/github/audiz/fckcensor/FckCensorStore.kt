@@ -6,7 +6,6 @@ import io.github.audiz.core.currentTimeMillis
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -131,9 +130,9 @@ object FckCensorStore {
 
     /** Запуск периодического обновления. Вызывать один раз на старте приложения. */
     fun startAutoRefresh(scope: CoroutineScope) {
-        scope.launch(Dispatchers.Default + SupervisorJob()) {
+        scope.launch(Dispatchers.Default) {
             while (isActive) {
-                tryRefresh()
+                if (FckCensorSettings.control.fck) tryRefresh()
                 delay(REFRESH_PERIOD_MS)
             }
         }

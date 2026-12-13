@@ -72,8 +72,7 @@ actual fun WebLoginDialog(
                 "закрой окно и используй вход по коду (как на ТВ) в настройках. " +
                 "После входа окно закроется само."
         WebLoginTarget.RUTRACKER ->
-            "Войди в свой аккаунт RuTracker и при необходимости пройди проверку сайта. " +
-                "Используются только права этой учётной записи. После появления сессии окно закроется само."
+            "Пройдите проверку сайта и войдите в аккаунт. Затем нажмите «Готово»."
     }
 
     fun tryCapture(): Boolean {
@@ -102,14 +101,8 @@ actual fun WebLoginDialog(
                     true
                 } else false
             }
-            WebLoginTarget.RUTRACKER -> {
-                val cookies = cm.getCookie("https://rutracker.org") ?: return false
-                val authenticated = cookies.split(';').any { it.trim().startsWith("bb_session=") }
-                if (authenticated) {
-                    onResult(cookies)
-                    true
-                } else false
-            }
+            // User confirms login after completing the site challenge. Cookies stay in WebView.
+            WebLoginTarget.RUTRACKER -> false
         }
     }
 
@@ -130,6 +123,12 @@ actual fun WebLoginDialog(
                     IconButton(onClick = onDismiss) {
                         Icon(Icons.Filled.Close, contentDescription = "Закрыть")
                     }
+                    if (target == WebLoginTarget.RUTRACKER) {
+                        androidx.compose.material3.TextButton(onClick = {
+                            CookieManager.getInstance().flush()
+                            onResult("")
+                        }) { Text("Готово") }
+                    }
                     Column(Modifier.weight(1f)) {
                         Text(title, style = MaterialTheme.typography.titleMedium)
                         Text(
@@ -147,22 +146,22 @@ actual fun WebLoginDialog(
                     factory = { ctx ->
                         val cm = CookieManager.getInstance()
                         cm.setAcceptCookie(true)
-                        // Для Deezer/YouTube нужна чистая форма входа. У RuTracker сохраняем
-                        // cookies проверки сайта, чтобы WebView и последующий POST были одной сессией.
-                        if (target != WebLoginTarget.RUTRACKER) {
-                            cm.removeAllCookies(null)
-                            cm.flush()
-                        }
+                        // A login must not clear unrelated accounts in the shared cookie store.
                         WebView(ctx).apply {
                             settings.javaScriptEnabled = true
                             settings.domStorageEnabled = true
-                            // Настольный UA — иначе Google блокирует OAuth в WebView
-                            // (ошибка disallowed_useragent).
-                            settings.userAgentString =
-                                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
-                                    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-                            cm.setAcceptThirdPartyCookies(this, true)
+                            settings.allowFileAccess = false
+                            settings.allowContentAccess = false
+                            cm.setAcceptThirdPartyCookies(this, target != WebLoginTarget.RUTRACKER)
                             webViewClient = object : WebViewClient() {
+                                override fun shouldOverrideUrlLoading(
+                                    view: WebView, request: android.webkit.WebResourceRequest,
+                                ): Boolean {
+                                    if (target != WebLoginTarget.RUTRACKER || !request.isForMainFrame) return false
+                                    return request.url.scheme != "https" || request.url.host != "rutracker.org" ||
+                                        request.url.port !in listOf(-1, 443)
+                                }
+
                                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                                     loading = true
                                 }
@@ -183,6 +182,7 @@ actual fun WebLoginDialog(
 
     // OAuth-редиректы не всегда вызывают onPageFinished — опрашиваем cookies.
     LaunchedEffect(target) {
+        if (target == WebLoginTarget.RUTRACKER) return@LaunchedEffect
         while (true) {
             delay(1_000)
             if (tryCapture()) break

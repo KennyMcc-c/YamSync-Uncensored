@@ -204,11 +204,16 @@ actual fun inspectLocalAudioFile(path: String): LocalAudioFileInfo {
 }
 
 @OptIn(ExperimentalForeignApi::class, BetaInteropApi::class)
+actual fun canWriteMusicFolder(path: String): Boolean =
+    NSFileManager.defaultManager.isWritableFileAtPath(path)
+
+@OptIn(ExperimentalForeignApi::class, BetaInteropApi::class)
 actual fun saveVerifiedTrackFile(
     basePath: String,
     artist: String,
     fileName: String,
     bytes: ByteArray,
+    expectedDurationMs: Long,
 ): LocalAudioFileInfo {
     val artistDir = "$basePath/${sanitizeDirName(artist.ifBlank { "Unknown Artist" })}"
     val fileManager = NSFileManager.defaultManager
@@ -222,6 +227,7 @@ actual fun saveVerifiedTrackFile(
         }
         val inspection = inspectLocalAudioFile(partPath)
         if (!inspection.isValid) error(inspection.error ?: "Аудиофайл не прошёл проверку")
+        io.github.audiz.download.audioDurationMismatchError(expectedDurationMs, inspection.durationMs)?.let { error(it) }
         if (fileManager.fileExistsAtPath(outputPath)) fileManager.removeItemAtPath(outputPath, error = null)
         if (!fileManager.moveItemAtPath(partPath, toPath = outputPath, error = null)) error("Не удалось завершить запись аудиофайла")
         io.github.audiz.player.LocalTrackResolver.invalidateAllCaches()

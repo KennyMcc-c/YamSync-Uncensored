@@ -112,13 +112,15 @@ data class TrackInfo(
     val durationMs: Long,
     // 🔥 ИСПРАВЛЕНИЕ: Используем TrackArtistInfo вместо ArtistInfo, чтобы избежать конфликта типов (Long vs String)
     val artists: List<TrackArtistInfo> = emptyList(),
-    val coverUri: String? = null
+    val coverUri: String? = null,
+    val version: String? = null,
 ) {
     fun toFullTrackInfo(): FullTrackInfo = FullTrackInfo(
         id = id,
         title = title,
         durationMs = durationMs,
         artists = artists.map { FullArtistInfo(id = it.id, name = it.name) },
+        version = version,
         coverUri = coverUri
     )
 }
@@ -188,6 +190,7 @@ fun FullTrackInfo.toTrackInfo(): TrackInfo = TrackInfo(
     title = title,
     durationMs = durationMs,
     artists = artists.map { TrackArtistInfo(id = it.id, name = it.name) },
+    version = version,
     coverUri = coverUri
 )
 

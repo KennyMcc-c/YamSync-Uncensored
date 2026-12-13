@@ -19,9 +19,14 @@ class MediaPlaybackServiceActionTest {
     }
 
     @Test
-    fun youtubeResolverCannotBeKilledByLegacyTwelveSecondTimeout() {
+    fun youtubeAndYandexReplacementHaveIndependentPreparationBudgets() {
         assertEquals(40_000L, playbackPrepareTimeoutMs("ytm:video-id", isTorrent = false))
-        assertEquals(12_000L, playbackPrepareTimeoutMs("12345", isTorrent = false))
+        // Numeric Yandex IDs may resolve external replacements through LocalStreamProxy.
+        assertEquals(45_000L, playbackPrepareTimeoutMs("12345", isTorrent = false))
+    }
+
+    @Test
+    fun torrentBudgetTakesPriorityOverCatalog() {
         assertEquals(150_000L, playbackPrepareTimeoutMs("ytm:video-id", isTorrent = true))
     }
 }

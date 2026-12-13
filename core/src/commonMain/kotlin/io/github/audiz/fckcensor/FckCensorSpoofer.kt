@@ -19,11 +19,6 @@ private const val YMUC_TRACKS_VERIFIED_COMMIT = "360827961c521cb45792cbbfc04553e
  * Две точки вызова (обе — в MusicRepository, см. интеграционный патч):
  *  - [applyTracks]   — после getTracksDetails(): метаданные треков;
  *  - [replacementStreamMeta] — в начале getTrackStreamMeta(): аудио без цензуры.
- *
- * Режимы (FckCensorSettings.mode):
- *  OFF       — модуль полностью прозрачен, нулевые накладные расходы;
- *  AUDIO_ONLY — только подмена аудиопотока;
- *  FULL      — метаданные + аудио.
  */
 object FckCensorSpoofer {
 
@@ -32,8 +27,7 @@ object FckCensorSpoofer {
      * Копирует только затронутые поля, остальное — как есть. Не мутирует исходники.
      */
     fun applyTracks(resp: YandexTracksDetailsResponse): YandexTracksDetailsResponse {
-        val mode = FckCensorSettings.mode
-        if (mode != FckCensorMode.FULL) return resp
+        if (!FckCensorSettings.control.fck) return resp
         val snap = FckCensorStore.snapshot
         if (snap.isEmpty || resp.result.isEmpty()) return resp
 
@@ -98,7 +92,7 @@ object FckCensorSpoofer {
 
     /** Есть ли для трека подмена аудио (для логики «при сбое — сначала оригинал»). */
     fun hasReplacement(trackId: String?): Boolean {
-        if (FckCensorSettings.mode == FckCensorMode.OFF) return false
+        if (!FckCensorSettings.control.fck) return false
         val id = realIdOf(trackId) ?: return false
         return FckCensorStore.snapshot.audioReplacements.containsKey(id)
     }
@@ -107,7 +101,7 @@ object FckCensorSpoofer {
         trackId: String,
         fetchSize: suspend (String) -> Long?,
     ): TrackStreamMeta? {
-        if (FckCensorSettings.mode == FckCensorMode.OFF) return null
+        if (!FckCensorSettings.control.fck) return null
         val realId = realIdOf(trackId) ?: return null
         if (bypassOnceIds.remove(realId)) {
             // один шанс оригиналу Яндекса после сбоя замены
@@ -151,7 +145,8 @@ object FckCensorSpoofer {
             codec = "mp3",
             bitrate = null,
             totalSizeBytes = size,
-            encrypted = false, // расширение модели YamSync, см. патч
+            encrypted = false,
+            sourceId = "fck:$realId",
         )
     }
 

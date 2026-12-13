@@ -33,38 +33,20 @@ import io.github.audiz.models.WaveSearchResultInfo
 import io.github.audiz.models.PlaylistInfo
 import io.github.audiz.models.FullTrackInfo
 import io.github.audiz.models.isLocal
+import io.github.audiz.search.SearchFilter
 
-/** Вкладки поиска: «Всё» — сводный результат, остальные — по типу сущности. */
-internal val defaultSearchTabs = listOf(
-    "all" to "Всё",
-    "track" to "Треки",
-    "album" to "Альбомы",
-    "artist" to "Исполнители",
-    "playlist" to "Плейлисты",
-    "deezer" to "Deezer",
-    "ytm" to "YouTube Music",
-)
-
-/**
- * Полоса вкладок поиска. Рендерится и до начала поиска — можно заранее
- * выбрать, например, вкладку Deezer, и первый запрос уйдёт сразу в неё.
- */
 @Composable
-fun SearchTabsBar(
-    searchTab: String,
-    onSearchTabChange: (String) -> Unit,
-    tabs: List<Pair<String, String>> = defaultSearchTabs,
-) {
+internal fun SearchTabsBar(filters: List<SearchFilter>, selected: SearchFilter, onSelect: (SearchFilter) -> Unit) {
     ScrollableTabRow(
-        selectedTabIndex = tabs.indexOfFirst { it.first == searchTab }.coerceAtLeast(0),
+        selectedTabIndex = filters.indexOf(selected).coerceAtLeast(0),
         edgePadding = 8.dp,
         modifier = Modifier.fillMaxWidth(),
     ) {
-        tabs.forEach { (key, label) ->
+        filters.forEach { filter ->
             Tab(
-                selected = searchTab == key,
-                onClick = { onSearchTabChange(key) },
-                text = { Text(label) },
+                selected = selected == filter,
+                onClick = { onSelect(filter) },
+                text = { Text(filter.label) },
             )
         }
     }
@@ -72,13 +54,13 @@ fun SearchTabsBar(
 
 @Composable
 fun SearchResultsList(
-    result: YandexMusicResponse,
+    result: YandexMusicResponse?,
     onArtistClick: (String) -> Unit,
     onPlaylistClick: (PlaylistInfo) -> Unit,
     onAlbumClick: ((albumId: Long, albumTitle: String) -> Unit)? = null,
     isTrackDownloading: Boolean,
     downloadingTrackId: String?,
-    onDownloadTrack: (trackId: String, trackTitle: String, artistName: String) -> Unit,
+    onDownloadTrack: (FullTrackInfo) -> Unit,
     onPlayTrack: (trackId: String, trackTitle: String, artistName: String) -> Unit,
     onWaveClick: ((WaveSearchResultInfo) -> Unit)? = null,
     playingTrackId: String? = null,
@@ -89,7 +71,7 @@ fun SearchResultsList(
     onTogglePlayPause: () -> Unit = {},
     onStopPlayback: () -> Unit = {},
     onSeek: (Long) -> Unit = {},
-    isTrackDownloaded: (artistName: String, trackTitle: String) -> Boolean = { _, _ -> false },
+    isTrackDownloaded: (FullTrackInfo) -> Boolean = { false },
     isTrackInPlaylist: ((FullTrackInfo) -> Boolean)? = null,
     onDeleteTrack: ((trackId: String, trackTitle: String, artistName: String) -> Unit)? = null,
     onAddToPlaylist: ((FullTrackInfo) -> Unit)? = null,
@@ -98,10 +80,7 @@ fun SearchResultsList(
     onToggleArtistLike: ((id: Long, name: String) -> Unit)? = null,
     isAlbumLiked: (Long) -> Boolean = { false },
     onToggleAlbumLike: ((AlbumInfo) -> Unit)? = null,
-    // Текущая вкладка поиска (полоса вкладок живёт в App.kt под селектором движка)
-    searchTab: String = "all",
-    typedResults: List<TypedResult>? = null,
-    typedLoading: Boolean = false,
+    loading: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val listState = rememberLazyListState()
@@ -119,8 +98,8 @@ fun SearchResultsList(
         }
     }
 
-    val searchItems = remember(result) {
-        result.result?.results?.filter { item ->
+    val displayItems = remember(result) {
+        result?.result?.results?.filter { item ->
             when (item.type) {
                 "track" -> item.track != null
                 "artist" -> item.artist != null
@@ -132,32 +111,15 @@ fun SearchResultsList(
         } ?: emptyList()
     }
 
-    // Вкладки типизированного поиска: на вкладке «Всё» показываем сводный mixed-результат,
-    // на остальных — полный поиск по выбранному типу сущности.
-    val displayItems = remember(searchTab, typedResults, searchItems) {
-        if (searchTab == "all") searchItems
-        else (typedResults ?: emptyList()).filter { item ->
-            when (item.type) {
-                "track" -> item.track != null
-                "artist" -> item.artist != null
-                "playlist" -> item.playlist != null
-                "album" -> item.album != null
-                else -> false
-            }
-        }
-    }
-
-    LaunchedEffect(result.result?.text) {
-        if (searchItems.isNotEmpty()) {
+    LaunchedEffect(result?.result?.text) {
+        if (displayItems.isNotEmpty()) {
             listState.scrollToItem(0)
         }
     }
 
     Column(modifier = modifier.fillMaxWidth()) {
-        // Полоса вкладок вынесена наверх, под селектор поисковика (App.kt),
-        // и видна всегда — здесь она дублировала её и съедала место списка.
         Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
-            if (searchTab != "all" && typedLoading && displayItems.isEmpty()) {
+            if (loading && displayItems.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -174,7 +136,7 @@ fun SearchResultsList(
                         )
                     }
                 }
-            } else if (searchTab != "all" && !typedLoading && displayItems.isEmpty()) {
+            } else if (!loading && displayItems.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(
                         text = "Ничего не найдено",
@@ -209,9 +171,9 @@ fun SearchResultsList(
                         },
                         isTrackDownloading = isTrackDownloading,
                         downloadingTrackId = downloadingTrackId,
-                        onDownloadTrack = { trackId, trackTitle, artistName ->
+                        onDownloadTrack = { track ->
                             dismissKeyboard()
-                            onDownloadTrack(trackId, trackTitle, artistName)
+                            onDownloadTrack(track)
                         },
                         onPlayTrack = { trackId, trackTitle, artistName ->
                             dismissKeyboard()
@@ -263,7 +225,7 @@ private fun ResultCard(
     onAlbumClick: ((Long, String) -> Unit)? = null,
     isTrackDownloading: Boolean,
     downloadingTrackId: String?,
-    onDownloadTrack: (trackId: String, trackTitle: String, artistName: String) -> Unit,
+    onDownloadTrack: (FullTrackInfo) -> Unit,
     onPlayTrack: (trackId: String, trackTitle: String, artistName: String) -> Unit,
     onWaveClick: ((WaveSearchResultInfo) -> Unit)? = null,
     playingTrackId: String? = null,
@@ -274,7 +236,7 @@ private fun ResultCard(
     onTogglePlayPause: () -> Unit = {},
     onStopPlayback: () -> Unit = {},
     onSeek: (Long) -> Unit = {},
-    isTrackDownloaded: (artistName: String, trackTitle: String) -> Boolean = { _, _ -> false },
+    isTrackDownloaded: (FullTrackInfo) -> Boolean = { false },
     isTrackInPlaylist: ((FullTrackInfo) -> Boolean)? = null,
     onDeleteTrack: ((trackId: String, trackTitle: String, artistName: String) -> Unit)? = null,
     onAddToPlaylist: ((FullTrackInfo) -> Unit)? = null,
@@ -295,7 +257,7 @@ private fun ResultCard(
             (playingTrackId != null && fullTrack.realId?.removePrefix("local:") == playingTrackId.removePrefix("local:"))
         ) && (isPlaying || isPaused)
         val isCurrentTrackPlaying = isCurrentTrackActive && isPlaying && !isPaused
-        val isDownloaded = fullTrack.isLocal || isTrackDownloaded(artistsString, fullTrack.title)
+        val isDownloaded = fullTrack.isLocal || isTrackDownloaded(fullTrack)
         val isInPlaylist = isTrackInPlaylist?.invoke(fullTrack) ?: false
 
         CompactTrackRow(
@@ -313,7 +275,7 @@ private fun ResultCard(
                 onPlay = { onPlayTrack(track.id, track.title, artistsString) },
                 onTogglePlayPause = onTogglePlayPause,
                 onSeek = onSeek,
-                onDownload = { onDownloadTrack(track.id, track.title, artistsString) },
+                onDownload = { onDownloadTrack(fullTrack) },
                 onDelete = if (onDeleteTrack != null) {
                     { onDeleteTrack(fullTrack.realId ?: track.id, track.title, artistsString) }
                 } else null,

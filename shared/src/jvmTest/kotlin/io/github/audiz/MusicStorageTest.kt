@@ -278,7 +278,7 @@ u32G222fr8cwmMJAwBCgr+ajvLadshwpfq3ZKWs7r/h1xX5bu/PWX2t2shyv+FY2wmPxdECHBzzgAUAD
             defaultRoot = publicRoot,
             additionalRoots = listOf(publicRoot, appRoot),
         )
-        assertEquals("$appRoot/LQ", fallback)
+        assertEquals(File(appRoot, "LQ").absolutePath, fallback)
     }
 
     @Test
@@ -340,6 +340,24 @@ u32G222fr8cwmMJAwBCgr+ajvLadshwpfq3ZKWs7r/h1xX5bu/PWX2t2shyv+FY2wmPxdECHBzzgAUAD
     }
 
     @Test
+    fun wrongDurationDoesNotReplaceExistingTrack() {
+        val root = java.nio.file.Files.createTempDirectory("duration_guard").toFile()
+        try {
+            val file = File(root, "Artist/Artist — Song.wav")
+            file.parentFile.mkdirs()
+            val old = validWavBytes(16000)
+            file.writeBytes(old)
+            kotlin.test.assertFailsWith<IllegalStateException> {
+                saveVerifiedTrackFile(root.absolutePath, "Artist", file.name, validWavBytes(), 180_000L)
+            }
+            assertTrue(old.contentEquals(file.readBytes()))
+            assertEquals(listOf(file), file.parentFile.listFiles().orEmpty().toList())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun testScanDownloadedTracks() {
         val tempDir = java.nio.file.Files.createTempDirectory("scan_downloaded_test").toFile()
         try {
@@ -361,19 +379,21 @@ u32G222fr8cwmMJAwBCgr+ajvLadshwpfq3ZKWs7r/h1xX5bu/PWX2t2shyv+FY2wmPxdECHBzzgAUAD
     }
 
     @Test
-    fun downloadedTorrentIsFoundBySavedFileNameWhenAudioTagsDiffer() {
-        val path = "/music/Torrent/Нужный Артист/Раздача — Нужный Трек.mp3"
-        val candidate = io.github.audiz.models.FullTrackInfo(
-            id = "local:$path",
-            realId = path,
-            title = "Другой тег",
-            artists = listOf(io.github.audiz.models.FullArtistInfo(id = 0L, name = "Другой исполнитель")),
-        )
-
-        assertTrue(downloadedTorrentTrackMatches(candidate, "нужный трек", "Нужный Артист"))
-        assertTrue(downloadedTorrentTrackMatches(candidate, "Нужный Трек", ""))
-        assertFalse(downloadedTorrentTrackMatches(candidate, "Нужный Трек", "Посторонний Артист"))
-        assertFalse(downloadedTorrentTrackMatches(candidate, "Отсутствующий Трек", "Нужный Артист"))
+    fun downloadedTorrentAppearsWithItsOwnPathEvenWhenTheTitleMatchesHQ() {
+        val root = java.nio.file.Files.createTempDirectory("downloaded_torrent").toFile()
+        try {
+            val files = listOf("Torrent/Album", "HQ/Artist").map { folder ->
+                File(root, "$folder/Artist — Song.wav").apply {
+                    parentFile.mkdirs()
+                    writeBytes(validWavBytes())
+                }
+            }
+            val tracks = scanDownloadedTracks(root.absolutePath)
+            assertEquals(files.map { it.absolutePath }.toSet(), tracks.map { it.realId }.toSet())
+            assertTrue(tracks.all { it.id == "local:${it.realId}" })
+        } finally {
+            root.deleteRecursively()
+        }
     }
 
     @Test

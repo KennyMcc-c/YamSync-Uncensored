@@ -10,8 +10,6 @@ object AppConfigKeys {
     const val DZ_ARL = "dz_arl"
     const val YTM_LIKES = "ytm_likes"
 
-    /** Лайки «Торрент»: треки/исполнители/альбомы с торрента (отдельная вкладка). */
-    const val TORRENT_LIKES = "torrent_likes"
     const val YTM_COOKIE = "ytm_cookie"
     const val RUTRACKER_COOKIE = "rutracker_cookie"
     const val RUTRACKER_USER_AGENT = "rutracker_user_agent"
@@ -20,7 +18,7 @@ object AppConfigKeys {
     const val YTM_TOKEN_EXPIRES_AT = "ytm_token_expires_at"
     const val YTM_RESOLVE_CACHE = "ytm_resolve_cache"
     const val FCK_LIST_CACHE = "fck_list_cache_v1"
-    const val YM_LIBERTY_LIST_CACHE = "ym_liberty_list_cache_v1"
+    const val YM_LIBERTY_LIST_CACHE = "ym_liberty_list_cache_v2"
     const val BACKGROUND_PATTERN = "background_pattern"
     const val DOWNLOAD_QUALITY = "download_quality"
     const val APP_THEME = "app_theme"

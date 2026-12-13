@@ -55,6 +55,7 @@ object TorrentSearch {
         val sizeBytes: Long,
         val seeds: Int,
         val source: String,
+        val topicId: String? = null,
     ) {
         val magnet: String get() = TorrentRegistry.magnetOf(infoHash, title)
     }
@@ -166,7 +167,7 @@ object TorrentSearch {
      * Поиск по всем движкам. Движки работают параллельно, результаты обоих
      * вариантов запроса дедуплицируются по infohash и сортируются по сидам.
      */
-    suspend fun search(query: String, limit: Int = 20): List<Result> {
+    suspend fun search(query: String, limit: Int = 20, includeRuTracker: Boolean = true): List<Result> {
         val q = query.trim()
         lastEngineReport = ""
         lastFallbackQuery = null
@@ -190,10 +191,10 @@ object TorrentSearch {
                     async { runEngine("Knaben", variant) { searchKnaben(it) } },
                     async { runEngine("RuTor", variant) { searchRuTor(it) } },
                     async { runEngine("NNM-Club", variant) { searchNnmClub(it) } },
-                    async { runEngine("RuTracker", variant) { searchRuTracker(it) } },
+                    if (includeRuTracker) async { runEngine("RuTracker", variant) { searchRuTracker(it) } } else null,
                     async { runEngine("1337x", variant) { search1337x(it) } },
                 )
-                jobs.map { it.await() }
+                jobs.filterNotNull().map { it.await() }
             }
             for (outcome in outcomes) {
                 val previousStatus = status[outcome.name]

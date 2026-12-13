@@ -175,7 +175,7 @@ class LocalMediaManager {
 
     fun parseM3uFile(m3uPath: String): List<String> {
         val content = readTextFile(m3uPath) ?: return emptyList()
-        val dir = m3uPath.substringBeforeLast('/', "")
+        val dir = normalizePath(m3uPath).substringBeforeLast('/', "")
         val result = mutableListOf<String>()
 
         content.lineSequence().forEach { line ->

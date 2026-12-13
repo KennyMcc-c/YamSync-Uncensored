@@ -4,32 +4,24 @@ import android.os.Environment
 import java.io.File
 import java.io.FileOutputStream
 
-private fun publicMusicDir(): File =
-    File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC), "YandexDownloader")
+private const val APP_MUSIC_FOLDER = "YandexDownloader"
+
+internal fun publicMusicDir(): File =
+    File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC), APP_MUSIC_FOLDER)
 
 private fun appExternalMusicDir(): File? = runCatching {
     AppContextHolder.appContext.getExternalFilesDir(Environment.DIRECTORY_MUSIC)
-        ?.let { File(it, "YandexDownloader") }
+        ?.let { File(it, APP_MUSIC_FOLDER) }
 }.getOrNull()
 
 private fun appInternalMusicDir(): File? = runCatching {
-    File(AppContextHolder.appContext.filesDir, "Music/YandexDownloader")
+    File(AppContextHolder.appContext.filesDir, "Music/$APP_MUSIC_FOLDER")
 }.getOrNull()
 
 /** canWrite() на Android/FUSE не гарантирует open(): проверяем именно создание
  *  небольшого аудиофайла и сразу удаляем только созданный нами probe. */
-private fun canCreateAudioFile(dir: File): Boolean {
-    val probe = File(dir, "yamsync-write-${System.nanoTime()}.mp3")
-    return try {
-        if (!dir.exists() && !dir.mkdirs() && !dir.isDirectory) return false
-        FileOutputStream(probe).use { it.write(0) }
-        true
-    } catch (_: Exception) {
-        false
-    } finally {
-        if (probe.exists()) probe.delete()
-    }
-}
+private fun canCreateAudioFile(dir: File): Boolean =
+    (dir.isDirectory || dir.mkdirs()) && canWriteMusicFolder(dir.absolutePath)
 
 actual fun getDefaultMusicDir(): String {
     val public = publicMusicDir()

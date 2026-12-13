@@ -11,7 +11,7 @@ object DeepLinkHandler {
     private val _pendingYamSyncUri = MutableStateFlow<String?>(null)
     val pendingYamSyncUri: StateFlow<String?> = _pendingYamSyncUri.asStateFlow()
 
-    /** Magnet-ссылка извне (из браузера/файлового менеджера) — App() забирает и играет. */
+    /** Magnet-ссылка извне (из браузера/файлового менеджера) — App() откроет экран выбора. */
     private val _pendingMagnet = MutableStateFlow<String?>(null)
     val pendingMagnet: StateFlow<String?> = _pendingMagnet.asStateFlow()
 
@@ -22,7 +22,7 @@ object DeepLinkHandler {
     fun handleUrl(url: String?) {
         if (url.isNullOrBlank()) return
         val clean = url.trim()
-        // FckCensor: magnet-ссылка открыта извне — направляем в торрент-плеер
+        // FckCensor: magnet-ссылка открыта извне — передаём в поиск раздач
         if (clean.startsWith("magnet:", ignoreCase = true)) {
             _pendingMagnet.value = clean
             return

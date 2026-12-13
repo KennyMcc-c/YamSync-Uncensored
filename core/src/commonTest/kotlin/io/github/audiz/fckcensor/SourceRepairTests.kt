@@ -1225,6 +1225,18 @@ class SourceRepairTests {
     }
 
     @Test
+    fun videoBitrateDoesNotBeatTheBestActualAudioStream() {
+        fun stream(mime: String, rate: Int) = YtmCatalog.YtmStream("https://example.invalid", mime, rate, 1000)
+        val mixed = stream("video/mp4", 1_000_000)
+        val webm = stream("audio/webm", 160_000)
+        val aac = stream("audio/mp4", 128_000)
+        val low = stream("audio/mp4", 48_000)
+        val offered = listOf(mixed, low, webm, aac)
+        assertEquals(listOf(webm, aac, low), YtmCatalog.preferredAudio(offered, mp4Only = false))
+        assertEquals(listOf(aac, low), YtmCatalog.preferredAudio(offered, mp4Only = true))
+    }
+
+    @Test
     fun matcherRemovesSeveralArtistsFromCollaborationTitle() {
         val candidate = YtmMatcher.Candidate(
             videoId = "po-domam",

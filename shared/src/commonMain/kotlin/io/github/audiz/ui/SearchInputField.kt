@@ -1,5 +1,6 @@
 package io.github.audiz.ui
 
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -24,7 +25,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.PointerIcon
@@ -41,12 +41,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import io.github.audiz.getPlatform
+import io.github.audiz.search.SearchSource
+import io.github.audiz.search.SearchTarget
 import io.github.audiz.search.SearchSuggestion
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 
 @Composable
-fun SearchInputField(
+internal fun SearchInputField(
+    target: SearchTarget,
+    onSourceChange: (SearchSource) -> Unit,
+    onTorrentClick: () -> Unit,
     query: String,
     onQueryChange: (String) -> Unit,
     onSearchClick: () -> Unit,
@@ -62,25 +67,25 @@ fun SearchInputField(
     val clipboardManager = androidx.compose.ui.platform.LocalClipboardManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
-    val focusRequester = remember { FocusRequester() }
-    val parsedTrackId = remember(query) { io.github.audiz.DeepLinkHandler.extractTrackId(query) }
-    val isLink = parsedTrackId != null
+    val sourceFocus = remember { FocusRequester() }
+    val source = target.source
+    val isLink = remember(target, query) { target.trackLink(query) != null }
     val isMobile = remember { getPlatform().isMobile }
-    var suggestions by remember(query, isFocused, isLink) {
+    var suggestions by remember(source, query, isFocused, isLink) {
         mutableStateOf<List<SearchSuggestion>>(emptyList())
     }
-    var suggestionsDismissed by remember(query, isFocused) { mutableStateOf(false) }
+    var suggestionsDismissed by remember(source, query, isFocused) { mutableStateOf(false) }
     var selectedSuggestion by remember(query, suggestions) { mutableStateOf(-1) }
     val suggestionsExpanded = isFocused && !isLink && !suggestionsDismissed && suggestions.isNotEmpty()
 
-    // На части Android/IME фокус появляется раньше готовности окна, поэтому
-    // одного системного нажатия недостаточно. Повторяем show() именно после
-    // пользовательского фокуса; при обычной рекомпозиции эффект не запускается.
+    val inputMode = androidx.compose.ui.platform.LocalInputModeManager.current
     LaunchedEffect(isFocused) {
-        if (isFocused && isMobile) keyboardController?.show()
+        if (isFocused && isMobile && inputMode.inputMode == androidx.compose.ui.input.InputMode.Touch) {
+            keyboardController?.show()
+        }
     }
 
-    LaunchedEffect(query, isFocused, isLink, suggestionsDismissed) {
+    LaunchedEffect(source, query, isFocused, isLink, suggestionsDismissed) {
         suggestions = emptyList()
         if (isFocused && query.isNotBlank() && !isLink && !suggestionsDismissed) {
             loadSuggestions(query).collect { suggestions = it }
@@ -103,9 +108,7 @@ fun SearchInputField(
         }
     }
 
-    var isCompactState by remember { mutableStateOf(false) }
-
-    val inputField: @Composable RowScope.() -> Unit = {
+    val inputField: @Composable RowScope.(Boolean, Boolean) -> Unit = { narrow, compact ->
         Row(
             modifier = Modifier
                 .weight(1f)
@@ -115,17 +118,19 @@ fun SearchInputField(
                     color = if (isLink) MaterialTheme.colorScheme.primary else if (isFocused) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
                     shape = RoundedCornerShape(12.dp)
                 )
-                .padding(horizontal = 12.dp),
+                .padding(horizontal = if (narrow) 6.dp else 12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(
-                imageVector = if (isLink) Icons.Filled.Link else Icons.Filled.Search,
-                contentDescription = if (isLink) "Ссылка на трек" else "Поиск",
-                tint = if (isLink || isFocused) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                modifier = Modifier.size(18.dp)
-            )
+            if (!narrow || isLink) {
+                Icon(
+                    imageVector = if (isLink) Icons.Filled.Link else Icons.Filled.Search,
+                    contentDescription = if (isLink) "Ссылка на трек" else "Поиск",
+                    tint = if (isLink || isFocused) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                    modifier = Modifier.size(18.dp)
+                )
 
-            Spacer(modifier = Modifier.width(8.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+            }
 
             Box(
                 modifier = Modifier.weight(1f),
@@ -133,7 +138,12 @@ fun SearchInputField(
             ) {
                 if (query.isEmpty()) {
                     Text(
-                        text = "Поиск музыки",
+                        text = when {
+                                narrow -> "Поиск"
+                                source == SearchSource.YOUTUBE_VIDEO -> "Поиск видео"
+                                source == SearchSource.YOUTUBE_MUSIC -> "YouTube Music"
+                                else -> "Поиск музыки"
+                            },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         softWrap = false,
@@ -147,30 +157,32 @@ fun SearchInputField(
                     onValueChange = onQueryChange,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .focusRequester(focusRequester)
+                        .searchNavigation(
+                            fallback = sourceFocus,
+                            empty = query.isEmpty(),
+                            onVertical = { down ->
+                                val next = nextSuggestion(selectedSuggestion, if (suggestionsExpanded) suggestions.size else 0, down)
+                                if (next != null) selectedSuggestion = next
+                                next != null
+                            },
+                            onConfirm = {
+                                val item = suggestions.getOrNull(selectedSuggestion)
+                                if (suggestionsExpanded && item != null) selectSuggestion(item)
+                                suggestionsExpanded && item != null
+                            },
+                            onEscape = {
+                                if (suggestionsExpanded) suggestionsDismissed = true
+                                suggestionsExpanded
+                            },
+                        )
                         .onPreviewKeyEvent { event ->
-                        if (event.type != KeyEventType.KeyDown || !suggestionsExpanded) {
-                            false
-                        } else when (event.key) {
-                            Key.DirectionDown -> {
-                                selectedSuggestion = (selectedSuggestion + 1) % suggestions.size
+                            if (event.type == KeyEventType.KeyDown && (event.key == Key.Enter || event.key == Key.NumPadEnter)) {
+                                val item = suggestions.getOrNull(selectedSuggestion)
+                                if (suggestionsExpanded && item != null) selectSuggestion(item)
+                                else if (query.isBlank()) keyboardController?.show() else handleSearch()
                                 true
-                            }
-                            Key.DirectionUp -> {
-                                selectedSuggestion = if (selectedSuggestion <= 0) suggestions.lastIndex else selectedSuggestion - 1
-                                true
-                            }
-                            Key.Enter, Key.NumPadEnter -> {
-                                suggestions.getOrNull(selectedSuggestion)?.let(selectSuggestion) ?: handleSearch()
-                                true
-                            }
-                            Key.Escape -> {
-                                suggestionsDismissed = true
-                                true
-                            }
-                            else -> false
-                        }
-                    },
+                            } else false
+                        },
                     singleLine = true,
                     textStyle = MaterialTheme.typography.bodyMedium.copy(
                         color = MaterialTheme.colorScheme.onSurface
@@ -223,7 +235,7 @@ fun SearchInputField(
                             indication = null,
                             onClick = {
                                 onClear()
-                                if (isCompactState) focusManager.clearFocus()
+                                if (compact) focusManager.clearFocus()
                             }
                         )
                         .pointerHoverIcon(PointerIcon.Hand),
@@ -321,15 +333,23 @@ fun SearchInputField(
     }
 
     BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
-        val isCompact = maxWidth < 480.dp
-        isCompactState = isCompact
+        val isCompact = maxWidth < 520.dp
+        val narrow = maxWidth < 300.dp
+        val showSourceLabel = maxWidth >= 640.dp
         // Одна и та же иерархия при любом состоянии, иначе поле теряет фокус при вводе первого символа
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(if (narrow) 4.dp else 8.dp)
         ) {
-            inputField()
+            inputField(narrow, isCompact)
+            SearchEngineSelector(
+                modifier = Modifier.focusRequester(sourceFocus),
+                source = source,
+                showLabel = showSourceLabel,
+                onSourceChange = onSourceChange,
+                onTorrentClick = onTorrentClick,
+            )
             if (!isCompact) {
                 if (!isMobile || !isFocused || query.isNotBlank()) searchButton(Modifier)
                 trailingButton()

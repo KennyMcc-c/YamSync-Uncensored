@@ -37,7 +37,10 @@ android {
 
     defaultConfig {
         applicationId = "io.github.audiz.yandexdownloader"
-        minSdk = 24
+        minSdk = 26
+        if (providers.gradleProperty("yamsyncArm64Only").orNull == "true") {
+            ndk.abiFilters += "arm64-v8a"
+        }
         targetSdk = 34
         versionCode = 37
         versionName = appVersion
@@ -91,7 +94,7 @@ android {
 
     packaging {
         jniLibs {
-            useLegacyPackaging = false
+            useLegacyPackaging = true
         }
         resources {
             excludes += "META-INF/AL2.0"

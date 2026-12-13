@@ -88,7 +88,9 @@ val generateBuildInfo = tasks.register("generateBuildInfo") {
 kotlin {
     applyDefaultHierarchyTemplate()
     jvm()
-    androidTarget()
+    androidTarget {
+        compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_21)
+    }
     iosArm64()
     iosSimulatorArm64()
 
@@ -138,6 +140,10 @@ tasks.matching { it.name.startsWith("compile") }.configureEach {
 }
 
 android {
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_21
+        targetCompatibility = JavaVersion.VERSION_21
+    }
     namespace = "io.github.audiz.core"
     compileSdk = 35
     defaultConfig {

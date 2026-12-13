@@ -1,5 +1,9 @@
 package io.github.audiz.download
 
+import io.github.audiz.models.isLocal
+import io.github.audiz.player.downloadKey
+import io.github.audiz.player.DownloadedAudioWriter
+import io.github.audiz.fckcensor.YtmFallback
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -16,13 +20,10 @@ import io.github.audiz.inspectLocalAudioFile
 import io.github.audiz.player.LocalTrackResolver
 import io.github.audiz.saveAppConfig
 import io.github.audiz.saveFileToDirectPath
-import io.github.audiz.saveVerifiedTrackFile
 import io.github.audiz.saveTrackToFolder
-import io.github.audiz.sanitizeDirName
 import io.github.audiz.models.BatchTrackDownloadInfo
 import io.github.audiz.models.FullTrackInfo
 import io.github.audiz.models.isLocalTrackId
-import io.github.audiz.trackFileExists
 import io.github.audiz.ui.CoverImageLoader
 import io.github.audiz.util.AudioMetadataTagger
 import kotlinx.coroutines.CancellationException
@@ -40,7 +41,31 @@ object DownloadMemoryGuard {
     internal fun setAlbumActive(active: Boolean) { albumActive.value = active }
 }
 
-data class TrackDownloadFailure(val message: String, val retryable: Boolean)
+sealed interface TrackDownloadResult
+data class SavedTrack(val path: String, val alreadyPresent: Boolean) : TrackDownloadResult
+data class TrackDownloadFailure(val message: String, val retryable: Boolean = false) : TrackDownloadResult
+
+// Based on YamSync's classifyDownloadError. Never expose a signed URL in a playlist report.
+internal fun downloadFailure(error: Throwable): TrackDownloadFailure {
+    val raw = error.message.orEmpty()
+    val status = Regex("""\b(401|403|404|429|500|502|503|504)\b""").find(raw)?.value
+    val reason = when {
+        status == "401" -> "Требуется вход в аккаунт"
+        status == "403" || raw.contains("no-rights", true) -> "Трек недоступен для этого аккаунта или региона"
+        status == "404" -> "Трек не найден на сервере"
+        status == "429" -> "Слишком много запросов. Попробуйте позже"
+        status != null || isRetryableDownloadFailure(raw) -> "Временная ошибка сети или сервера"
+        raw.contains("ENOSPC", true) -> "Недостаточно места для записи"
+        raw.contains("EACCES", true) -> "Нет доступа к папке загрузки"
+        raw.contains("://") || raw.contains("token", true) || raw.contains("authorization", true) -> "Ошибка загрузки"
+        else -> raw.lineSequence().first().take(140).ifBlank { "Не удалось загрузить трек" }
+    }
+    return TrackDownloadFailure(reason, status in setOf("429", "500", "502", "503", "504") ||
+        (status == null && isRetryableDownloadFailure(raw)))
+}
+
+private fun canUseBatchLink(id: String): Boolean =
+    YtmFallback.getOverride(id) == null && !YtmFallback.isKnownCensoredTrack(id)
 
 /** Повтор имеет смысл только для временных сетевых ошибок, а не для прав, токенов и невалидного аудио. */
 internal fun isRetryableDownloadFailure(message: String): Boolean {
@@ -146,8 +171,7 @@ class DownloadManager(
         const val MAX_ALBUM_TRACK_ATTEMPTS = 2
     }
 
-    var lastTrackDownloadFailure by mutableStateOf<TrackDownloadFailure?>(null)
-        private set
+    private val writer = DownloadedAudioWriter(repository, localTrackResolver) { findTrackInfo?.invoke(it) }
 
     var isTrackDownloading by mutableStateOf(false)
         private set
@@ -187,85 +211,32 @@ class DownloadManager(
         artistName: String,
         albumTitle: String? = null,
         year: String? = null,
-        coverUri: String? = null
+        coverUri: String? = null,
+        version: String? = null,
+        durationMs: Long = 0L,
     ) {
         if (isTrackDownloading) return
         if (isLocalTrackId(trackId)) {
-            onError("✅ Файл уже находится на диске: $trackTitle")
+            onStatusMessage("Уже на диске — $trackTitle")
             return
         }
 
+        isTrackDownloading = true
+        downloadingTrackId = trackId
         scope.launch {
-            isTrackDownloading = true
-            downloadingTrackId = trackId
-            onStatusMessage("Скачивание: $trackTitle")
             try {
-                val quality = getSelectedQuality()
-                val audioData = repository.downloadTrackAudio(trackId, quality = quality)
-
-                val rawExtension = audioData.type.substringBefore("-")
-                val extension = if (rawExtension.equals("aac", ignoreCase = true)) "m4a" else rawExtension
-                val cleanArtist = artistName.trim()
-                val cleanTitle = trackTitle.trim()
-                val fullFileName = sanitizeKeepSpaces(if (cleanArtist.isNotEmpty()) {
-                    "$cleanArtist — $cleanTitle.$extension"
-                } else {
-                    "$cleanTitle.$extension"
-                })
-
-                val qualityFolder = if (quality == "2") "HQ" else "LQ"
-                val storagePath = getMusicStoragePath()
-                val basePath = "$storagePath/$qualityFolder"
-
-                if (trackFileExists(basePath, cleanArtist, fullFileName)) {
-                    val existingPath = getDownloadedTrackPath(cleanArtist, cleanTitle)
-                    val inspection = existingPath?.let(::inspectLocalAudioFile)
-                    if (inspection?.isValid == true) {
-                        AppLogger.d("DownloadManager", "⏭️ Проверенный трек уже существует: $fullFileName")
-                        onError("✅ Уже скачан и проверен: $fullFileName")
-                        onStatusMessage("Уже скачан и проверен: $fullFileName")
-                        return@launch
-                    }
-                    throw IllegalStateException(
-                        "Существующий файл не прошёл проверку: ${inspection?.error ?: "не найден"}. Удалите его вручную перед повторной загрузкой.",
-                    )
-                }
-
-                val taggedBytes = prepareAndTagAudio(
-                    trackId = trackId,
-                    cleanTitle = cleanTitle,
-                    cleanArtist = cleanArtist,
-                    extension = extension,
-                    rawAudioBytes = audioData.result,
-                    albumTitle = albumTitle,
-                    year = year,
-                    coverUri = coverUri
+                onStatusMessage("Скачивание — $trackTitle")
+                val result = ensureTrackFile(
+                    trackId, trackTitle, artistName, albumTitle = albumTitle, year = year, coverUri = coverUri,
+                    version = version, expectedDurationMs = durationMs,
                 )
-
-                AppLogger.d("DownloadManager", "Saving to: $basePath / $cleanArtist / $fullFileName (size: ${taggedBytes.size} bytes)")
-                val inspection = saveVerifiedTrackFile(basePath, cleanArtist, fullFileName, taggedBytes)
-                check(inspection.isValid) {
-                    "Загруженный файл не прошёл проверку: ${inspection.error ?: "неизвестная ошибка"}. Файл не удалён автоматически."
+                when (result) {
+                    is SavedTrack -> {
+                        val status = if (result.alreadyPresent) "Уже на диске" else "Сохранено"
+                        onStatusMessage("$status — ${result.path}")
+                    }
+                    is TrackDownloadFailure -> onError("$trackTitle — ${result.message}")
                 }
-                incrementDownloadVersion()
-                onStatusMessage("Скачан и проверен: $fullFileName")
-
-                if (getPlayingTrackId() == trackId) {
-                    onUpdatePlayingFilePath(inspection.path)
-                }
-            } catch (e: OutOfMemoryError) {
-                AppLogger.e("DownloadManager", "OOM при скачивании $trackId ($trackTitle)", e)
-                val userMsg = "Недостаточно памяти для скачивания и добавления тегов. Трек не сохранён."
-                onError(userMsg)
-                onStatusMessage(userMsg)
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                val msg = e.message ?: e.toString()
-                // Сохраняем исходную причину CDN/источника: слово host в тексте
-                // не доказывает отсутствие интернета и не должно скрывать ошибку.
-                val userMsg = "Ошибка скачивания трека: $msg"
-                onError(userMsg)
-                onStatusMessage(userMsg)
             } finally {
                 isTrackDownloading = false
                 downloadingTrackId = null
@@ -301,7 +272,9 @@ class DownloadManager(
                 for ((index, track) in tracks.withIndex()) {
                     val artist = track.artists.joinToString(", ") { it.name }
                     downloadingTrackId = track.id
-                    val existingBefore = getDownloadedTrackPath(artist, track.title)
+                    val existingBefore = withContext(DispatcherIO) {
+                        getDownloadedTrackPath(artist, track.title, track.id, track.version)
+                    }
                     var path: String? = null
                     var failure: TrackDownloadFailure? = null
                     for (attempt in 1..MAX_ALBUM_TRACK_ATTEMPTS) {
@@ -324,7 +297,8 @@ class DownloadManager(
                                 null
                             }
                         }
-                        path = ensureTrackFile(
+                        val result = ensureTrackFile(
+                            version = track.version,
                             trackId = track.id,
                             trackTitle = track.title,
                             artistName = artist,
@@ -336,12 +310,12 @@ class DownloadManager(
                             notifyDownloadChanged = false,
                             expectedDurationMs = track.durationMs,
                         )
-                        if (path != null) {
+                        if (result is SavedTrack) {
+                            path = result.path
                             failure = null
                             break
                         }
-                        failure = lastTrackDownloadFailure
-                            ?: TrackDownloadFailure("Неизвестная ошибка загрузки", retryable = false)
+                        failure = result as TrackDownloadFailure
                         AppLogger.e(
                             "DownloadManager",
                             "Альбом «$albumTitle»: ${track.id} (${track.title}), попытка $attempt: ${failure.message}",
@@ -400,7 +374,8 @@ class DownloadManager(
                                 trackId = trackId,
                                 artist = cleanArtist,
                                 title = cleanTitle,
-                                selectedQuality = getSelectedQuality()
+                                selectedQuality = getSelectedQuality(),
+                                version = findTrackInfo?.invoke(trackId)?.version,
                             )
                         }
                     }
@@ -426,14 +401,17 @@ class DownloadManager(
                 ))
 
                 // Если трек сейчас играет, останавливаем его воспроизведение перед удалением файла с диска
+                if (localPath.isNullOrBlank()) {
+                    onError("Не удалось однозначно определить файл. Выберите его в «Скачанном».")
+                    return@launch
+                }
                 if (isPlayingCurrent) {
                     onStopPlayback()
                 }
-                val storagePath = getMusicStoragePath()
 
                 val success = withContext(DispatcherIO) {
                     deleteTrackFile(
-                        basePath = if (exactFilePath == null) storagePath else "",
+                        basePath = "",
                         artist = cleanArtist,
                         trackTitle = cleanTitle,
                         localFilePath = localPath
@@ -497,45 +475,19 @@ class DownloadManager(
     /**
      * Проверка, скачан ли трек на диск (в HQ или LQ или в корневую папку)
      */
-    fun isTrackDownloaded(artistName: String, trackTitle: String): Boolean {
+    fun isTrackDownloaded(
+        artistName: String, trackTitle: String, trackId: String? = null, version: String? = null,
+    ): Boolean {
         @Suppress("UNUSED_VARIABLE")
-        val version = downloadVersion
-        return localTrackResolver.isTrackDownloaded(artistName, trackTitle)
+        val refresh = downloadVersion
+        return localTrackResolver.isTrackDownloaded(artistName, trackTitle, trackId, version)
     }
 
-    fun getDownloadedTrackPath(artistName: String, trackTitle: String): String? {
-        return localTrackResolver.getDownloadedTrackPath(artistName, trackTitle)
-    }
+    fun getDownloadedTrackPath(
+        artistName: String, trackTitle: String, trackId: String? = null, version: String? = null,
+    ): String? = localTrackResolver.getDownloadedTrackPath(artistName, trackTitle, version, trackId, getSelectedQuality())
 
-    /**
-     * Гарантирует наличие файла трека на диске (находит существующий или скачивает его с встраиванием тегов)
-     */
     suspend fun ensureTrackFile(
-        trackId: String,
-        trackTitle: String,
-        artistName: String,
-        albumTitle: String? = null,
-        year: String? = null,
-        coverUri: String? = null,
-        coverBytesOverride: ByteArray? = null,
-        skipCoverFetch: Boolean = false,
-        notifyDownloadChanged: Boolean = true,
-        expectedDurationMs: Long = 0L,
-    ): String? = ensureTrackFileWithInfo(
-        trackId = trackId,
-        trackTitle = trackTitle,
-        artistName = artistName,
-        batchInfo = null,
-        albumTitle = albumTitle,
-        year = year,
-        coverUri = coverUri,
-        coverBytesOverride = coverBytesOverride,
-        skipCoverFetch = skipCoverFetch,
-        notifyDownloadChanged = notifyDownloadChanged,
-        expectedDurationMs = expectedDurationMs,
-    )
-
-    suspend fun ensureTrackFileWithInfo(
         trackId: String,
         trackTitle: String,
         artistName: String,
@@ -547,63 +499,31 @@ class DownloadManager(
         skipCoverFetch: Boolean = false,
         notifyDownloadChanged: Boolean = true,
         expectedDurationMs: Long = 0L,
-    ): String? {
-        lastTrackDownloadFailure = null
-        if (trackId.startsWith("local:")) {
-            val localPath = trackId.removePrefix("local:")
-            if (localFileExists(localPath)) {
-                val inspection = inspectLocalAudioFile(localPath)
-                val durationError = audioDurationMismatchError(expectedDurationMs, inspection.durationMs)
-                if (inspection.isValid && durationError == null) return localPath
-                lastTrackDownloadFailure = TrackDownloadFailure(
-                    "Существующий файл не прошёл проверку: ${inspection.error ?: durationError}. Файл не удалён.",
-                    retryable = false,
-                )
-                return null
-            }
-        }
-
-        val existing = getDownloadedTrackPath(artistName, trackTitle)
-        if (existing != null) {
-            val inspection = inspectLocalAudioFile(existing)
-            val durationError = audioDurationMismatchError(expectedDurationMs, inspection.durationMs)
-            if (inspection.isValid && durationError == null) return existing
-            lastTrackDownloadFailure = TrackDownloadFailure(
-                "Существующий файл не прошёл проверку: ${inspection.error ?: durationError}. " +
-                    "Файл не удалён; удалите его вручную перед повторной загрузкой.",
-                retryable = false,
-            )
-            return null
-        }
-
+        version: String? = null,
+    ): TrackDownloadResult {
         return try {
             val quality = getSelectedQuality()
-            // Пакетная ссылка Яндекса ускоряет обычную загрузку, но не должна
-            // перекрывать явно выбранный пользователем источник. Для ручного
-            // выбора идём через тот же repository.downloadTrackAudio, что и
-            // одиночное скачивание; остальной файловый пайплайн не меняется.
-            val useSelectedSource = io.github.audiz.fckcensor.YtmFallback
-                .hasManualUncensorOverride(trackId)
-            val audioData = if (batchInfo != null && !useSelectedSource) {
+            val key = downloadKey(trackId)
+            val info = findTrackInfo?.invoke(trackId)
+            val duration = expectedDurationMs.takeIf { it > 0 } ?: info?.durationMs ?: 0L
+            val cleanArtist = artistName.trim()
+            val cleanTitle = LocalTrackResolver.formatTrackTitle(trackTitle, version ?: info?.version)
+            val existing = withContext(DispatcherIO) {
+                val path = localTrackResolver.findLocalTrackFile(trackId, cleanArtist, cleanTitle, quality)
+                    ?: return@withContext null
+                val check = inspectLocalAudioFile(path)
+                val error = audioDurationMismatchError(duration, check.durationMs)
+                if (check.isValid && error == null) SavedTrack(path, alreadyPresent = true)
+                else TrackDownloadFailure("${check.error ?: error ?: "Файл не прошёл проверку"}. Файл не удалён.")
+            }
+            if (existing != null) return existing
+            if (isLocalTrackId(trackId)) return TrackDownloadFailure("Файл отсутствует на диске")
+            val audioData = if (batchInfo != null && canUseBatchLink(trackId)) {
                 repository.downloadTrackAudioFromInfo(batchInfo)
             } else {
                 repository.downloadTrackAudio(trackId, quality = quality)
             }
-
-            val rawExtension = audioData.type.substringBefore("-")
-            val extension = if (rawExtension.equals("aac", ignoreCase = true)) "m4a" else rawExtension
-            val cleanArtist = artistName.trim()
-            val cleanTitle = trackTitle.trim()
-            val fullFileName = sanitizeKeepSpaces(if (cleanArtist.isNotEmpty()) {
-                "$cleanArtist — $cleanTitle.$extension"
-            } else {
-                "$cleanTitle.$extension"
-            })
-
-            val qualityFolder = if (quality == "2") "HQ" else "LQ"
-            val storagePath = getMusicStoragePath()
-            val basePath = "$storagePath/$qualityFolder"
-
+            val extension = DownloadedAudioWriter.fileExtension(audioData)
             val taggedBytes = prepareAndTagAudio(
                 trackId = trackId,
                 cleanTitle = cleanTitle,
@@ -617,40 +537,19 @@ class DownloadManager(
                 skipCoverFetch = skipCoverFetch,
             )
 
-            val inspection = saveVerifiedTrackFile(basePath, cleanArtist, fullFileName, taggedBytes)
-            val durationError = audioDurationMismatchError(expectedDurationMs, inspection.durationMs)
-            if (!inspection.isValid || durationError != null) {
-                lastTrackDownloadFailure = TrackDownloadFailure(
-                    "Загруженный файл не прошёл проверку: ${inspection.error ?: durationError}. " +
-                        "Он не засчитан как успешная загрузка и не удалён автоматически.",
-                    retryable = false,
-                )
-                return null
+            if (key != downloadKey(trackId)) return TrackDownloadFailure("Версия изменилась. Повторите загрузку")
+            val savedPath = withContext(DispatcherIO) {
+                writer.savePrepared(quality, cleanArtist, cleanTitle, extension, taggedBytes, key, duration)
             }
-            val savedPath = inspection.path
-            AppLogger.i(
-                "DownloadManager",
-                "Проверено: $savedPath; ${inspection.format}, ${inspection.sizeBytes} байт, " +
-                    "${inspection.durationMs} мс, оценка ${inspection.estimatedBitrateKbps ?: "?"} кбит/с",
-            )
-            if (notifyDownloadChanged) incrementDownloadVersion()
-
-            if (getPlayingTrackId() == trackId) {
-                onUpdatePlayingFilePath(savedPath)
-            }
-            savedPath
-        } catch (e: OutOfMemoryError) {
-            lastTrackDownloadFailure = TrackDownloadFailure(
-                "Недостаточно памяти при загрузке или добавлении тегов; трек не сохранён", retryable = false,
-            )
-            AppLogger.e("DownloadManager", "OOM при подготовке $trackId ($trackTitle)", e)
-            null
+            if (notifyDownloadChanged) downloadVersion++
+            if (getPlayingTrackId() == trackId) onUpdatePlayingFilePath(savedPath)
+            SavedTrack(savedPath, alreadyPresent = false)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: OutOfMemoryError) {
+            TrackDownloadFailure("Недостаточно памяти для обработки файла")
         } catch (e: Exception) {
-            if (e is CancellationException) throw e
-            val message = e.message ?: e::class.simpleName ?: "Ошибка загрузки"
-            lastTrackDownloadFailure = TrackDownloadFailure(message, isRetryableDownloadFailure(message))
-            AppLogger.e("DownloadManager", "Ошибка подготовки $trackId ($trackTitle): $message", e)
-            null
+            downloadFailure(e)
         }
     }
 
@@ -659,9 +558,7 @@ class DownloadManager(
      */
     suspend fun getBatchTrackDownloadInfo(trackIds: List<String>): Map<String, BatchTrackDownloadInfo> {
         val quality = getSelectedQuality()
-        val regularTrackIds = trackIds.filterNot {
-            io.github.audiz.fckcensor.YtmFallback.hasManualUncensorOverride(it)
-        }
+        val regularTrackIds = trackIds.filter(::canUseBatchLink)
         if (regularTrackIds.isEmpty()) return emptyMap()
         return repository.getBatchTrackDownloadInfo(regularTrackIds, quality = quality)
     }
@@ -671,187 +568,60 @@ class DownloadManager(
         targetDirectory: String,
         customFileName: String? = null,
         onComplete: ((String?) -> Unit)? = null
-    ) {
-        scope.launch {
-            try {
-                val cleanArtist = track.artists.joinToString(", ") { it.name }.trim()
-                val cleanTitle = track.title.trim()
-                val defaultBaseTitle = if (cleanArtist.isNotEmpty()) "$cleanArtist — $cleanTitle" else cleanTitle
-                val chosenBaseTitle = customFileName?.trim()?.ifBlank { null } ?: defaultBaseTitle
-
-                onStatusMessage("⏳ Сохранение '$chosenBaseTitle' в папку...")
-
-                var localSrcPath: String? = null
-                if (track.id.startsWith("local:")) {
-                    val p = track.id.removePrefix("local:")
-                    if (localFileExists(p)) localSrcPath = p
-                }
-                if (localSrcPath == null) {
-                    val downloaded = getDownloadedTrackPath(cleanArtist, cleanTitle)
-                    if (downloaded != null && localFileExists(downloaded)) {
-                        localSrcPath = downloaded
-                    }
-                }
-                if (localSrcPath == null) {
-                    val currentPlayPath = getPlayingFilePath()?.removePrefix("local:")
-                    if (currentPlayPath != null && (getPlayingTrackId() == track.id || getPlayingTrackId() == track.realId) && localFileExists(currentPlayPath)) {
-                        localSrcPath = currentPlayPath
-                    }
-                }
-
-                if (localSrcPath != null) {
-                    val ext = localSrcPath.substringAfterLast('.', "mp3")
-                    val rawName = if (chosenBaseTitle.endsWith(".$ext", ignoreCase = true)) {
-                        chosenBaseTitle
-                    } else {
-                        "$chosenBaseTitle.$ext"
-                    }
-                    val fileName = sanitizeKeepSpaces(rawName)
-                    val saved = withContext(DispatcherIO) {
-                        copyFileToFolder(localSrcPath, targetDirectory, fileName)
-                    }
-                    if (saved != null) {
-                        onStatusMessage("✅ Файл сохранён: $fileName")
-                        onComplete?.invoke(saved)
-                    } else {
-                        onStatusMessage("❌ Ошибка копирования файла")
-                        onComplete?.invoke(null)
-                    }
-                    return@launch
-                }
-
-                val quality = getSelectedQuality()
-                val audioData = repository.downloadTrackAudio(track.id, quality = quality)
-                val rawExtension = audioData.type.substringBefore("-")
-                val extension = if (rawExtension.equals("aac", ignoreCase = true)) "m4a" else rawExtension
-                val rawName = if (chosenBaseTitle.endsWith(".$extension", ignoreCase = true)) {
-                    chosenBaseTitle
-                } else {
-                    "$chosenBaseTitle.$extension"
-                }
-                val fileName = sanitizeKeepSpaces(rawName)
-
-                val taggedBytes = prepareAndTagAudio(
-                    trackId = track.id,
-                    cleanTitle = cleanTitle,
-                    cleanArtist = cleanArtist,
-                    extension = extension,
-                    rawAudioBytes = audioData.result,
-                    albumTitle = track.albums.firstOrNull()?.title,
-                    year = track.albums.firstOrNull()?.year?.toString(),
-                    coverUri = track.coverUri
-                )
-
-                val saved = withContext(DispatcherIO) {
-                    saveTrackToFolder(targetDirectory, fileName, taggedBytes)
-                }
-
-                if (saved != null) {
-                    onStatusMessage("✅ Трек скачан и сохранён: $fileName")
-                    onComplete?.invoke(saved)
-                } else {
-                    onStatusMessage("❌ Ошибка сохранения трека на диск")
-                    onComplete?.invoke(null)
-                }
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                onStatusMessage("❌ Ошибка: ${e.message ?: e.toString()}")
-                onComplete?.invoke(null)
-            }
-        }
-    }
+    ) = exportTrack(track, targetDirectory, true, customFileName, onComplete)
 
     fun saveTrackToFilePath(
         track: FullTrackInfo,
         targetFilePath: String,
         onComplete: ((String?) -> Unit)? = null
+    ) = exportTrack(track, targetFilePath, false, null, onComplete)
+
+    private fun exportTrack(
+        track: FullTrackInfo, target: String, folder: Boolean, customName: String?, onComplete: ((String?) -> Unit)?,
     ) {
         scope.launch {
-            try {
-                val cleanArtist = track.artists.joinToString(", ") { it.name }.trim()
-                val cleanTitle = track.title.trim()
-                val baseTitle = if (cleanArtist.isNotEmpty()) "$cleanArtist — $cleanTitle" else cleanTitle
-
-                onStatusMessage("⏳ Сохранение '$baseTitle'...")
-
-                var localSrcPath: String? = null
-                if (track.id.startsWith("local:")) {
-                    val p = track.id.removePrefix("local:")
-                    if (localFileExists(p)) localSrcPath = p
-                }
-                if (localSrcPath == null) {
-                    val downloaded = getDownloadedTrackPath(cleanArtist, cleanTitle)
-                    if (downloaded != null && localFileExists(downloaded)) {
-                        localSrcPath = downloaded
-                    }
-                }
-                if (localSrcPath == null) {
-                    val currentPlayPath = getPlayingFilePath()?.removePrefix("local:")
-                    if (currentPlayPath != null && (getPlayingTrackId() == track.id || getPlayingTrackId() == track.realId) && localFileExists(currentPlayPath)) {
-                        localSrcPath = currentPlayPath
-                    }
-                }
-
-                if (localSrcPath != null) {
-                    val ext = localSrcPath.substringAfterLast('.', "mp3")
-                    val normalizedPath = if (targetFilePath.substringAfterLast('/', "").contains('.')) {
-                        targetFilePath
-                    } else {
-                        "$targetFilePath.$ext"
-                    }
-                    val saved = withContext(DispatcherIO) {
-                        copyFileToDirectPath(localSrcPath, normalizedPath)
-                    }
-                    if (saved != null) {
-                        val fileName = saved.substringAfterLast('/', saved.substringAfterLast('\\', saved))
-                        onStatusMessage("✅ Файл сохранён: $fileName")
-                        onComplete?.invoke(saved)
-                    } else {
-                        onStatusMessage("❌ Ошибка копирования файла")
-                        onComplete?.invoke(null)
-                    }
-                    return@launch
-                }
-
+            val saved = try {
+                val artist = track.artists.joinToString { it.name }.trim()
+                val title = LocalTrackResolver.formatTrackTitle(track.title, track.version)
                 val quality = getSelectedQuality()
-                val audioData = repository.downloadTrackAudio(track.id, quality = quality)
-                val rawExtension = audioData.type.substringBefore("-")
-                val extension = if (rawExtension.equals("aac", ignoreCase = true)) "m4a" else rawExtension
-
-                val normalizedPath = if (targetFilePath.substringAfterLast('/', "").contains('.')) {
-                    targetFilePath
-                } else {
-                    "$targetFilePath.$extension"
+                val source = withContext(DispatcherIO) {
+                    localTrackResolver.findLocalTrackFile(track.id, artist, title, quality)
+                        ?: getPlayingFilePath()?.removePrefix("local:")?.takeIf {
+                            getPlayingTrackId() == track.id && localFileExists(it)
+                        }
                 }
-
-                val taggedBytes = prepareAndTagAudio(
-                    trackId = track.id,
-                    cleanTitle = cleanTitle,
-                    cleanArtist = cleanArtist,
-                    extension = extension,
-                    rawAudioBytes = audioData.result,
-                    albumTitle = track.albums.firstOrNull()?.title,
-                    year = track.albums.firstOrNull()?.year?.toString(),
-                    coverUri = track.coverUri
-                )
-
-                val saved = withContext(DispatcherIO) {
-                    saveFileToDirectPath(normalizedPath, taggedBytes)
+                onStatusMessage("Сохранение — $title")
+                val audio = if (source == null) {
+                    check(!track.isLocal) { "Исходный файл отсутствует" }
+                    repository.downloadTrackAudio(track.id, quality = quality)
+                } else null
+                val ext = audio?.let { DownloadedAudioWriter.fileExtension(it) } ?: source!!.substringAfterLast('.', "mp3")
+                val bytes = audio?.let {
+                    prepareAndTagAudio(
+                        track.id, title, artist, ext, it.result, track.albums.firstOrNull()?.title,
+                        track.albums.firstOrNull()?.year?.toString(), track.coverUri,
+                    )
                 }
-
-                if (saved != null) {
-                    val fileName = saved.substringAfterLast('/', saved.substringAfterLast('\\', saved))
-                    onStatusMessage("✅ Трек скачан и сохранён: $fileName")
-                    onComplete?.invoke(saved)
-                } else {
-                    onStatusMessage("❌ Ошибка сохранения трека на диск")
-                    onComplete?.invoke(null)
-                }
+                withContext(DispatcherIO) {
+                    if (folder) {
+                        val name = customName?.trim()?.takeIf(String::isNotEmpty)
+                            ?: if (artist.isEmpty()) title else "$artist — $title"
+                        val file = sanitizeKeepSpaces(if (name.endsWith(".$ext", true)) name else "$name.$ext")
+                        if (source != null) copyFileToFolder(source, target, file)
+                        else saveTrackToFolder(target, file, checkNotNull(bytes))
+                    } else {
+                        val path = if ('.' in target.substringAfterLast('/').substringAfterLast('\\')) target else "$target.$ext"
+                        if (source != null) copyFileToDirectPath(source, path)
+                        else saveFileToDirectPath(path, checkNotNull(bytes))
+                    }
+                }.also { onStatusMessage(if (it != null) "Сохранено — $it" else "Не удалось сохранить файл") }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                onStatusMessage("❌ Ошибка: ${e.message ?: e.toString()}")
-                onComplete?.invoke(null)
+                onError(downloadFailure(e).message)
+                null
             }
+            onComplete?.invoke(saved)
         }
     }
 
@@ -877,8 +647,7 @@ class DownloadManager(
         }
 
         // У Deezer-треков (dz:) нет карточки в Яндекс API — пропускаем запрос деталей
-        if (effectiveCoverUri == null && !isLocalTrackId(trackId) &&
-            !io.github.audiz.fckcensor.DeezerClient.isDeezerTrackId(trackId)
+        if (effectiveCoverUri == null && !skipCoverFetch && trackId.substringBefore(':').toLongOrNull() != null
         ) {
             try {
                 val details = repository.getTracksDetails(listOf(trackId))

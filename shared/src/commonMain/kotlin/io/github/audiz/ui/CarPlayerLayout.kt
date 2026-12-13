@@ -1,5 +1,6 @@
 package io.github.audiz.ui
 
+import androidx.compose.material.icons.filled.ManageSearch
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -221,6 +222,16 @@ private fun CompactFullPlayer(
                 }
                 Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
                     FullPlayerContextLabel(state)
+                }
+                if (!mobileControls) {
+                    actions.onChooseVersion?.let { choose ->
+                        IconButton(
+                            onClick = choose,
+                            modifier = Modifier.size(headerButtonSize).pointerHoverIcon(PointerIcon.Hand),
+                        ) {
+                            Icon(Icons.Filled.ManageSearch, contentDescription = "Другие версии")
+                        }
+                    }
                 }
                 IconButton(
                     onClick = { actions.onConfigClick?.invoke() },

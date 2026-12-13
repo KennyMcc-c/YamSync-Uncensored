@@ -76,7 +76,7 @@ internal class TrackPreloader(
         return preloaded?.filePath != null || preloaded?.audioData != null ||
             next?.id?.startsWith("local:") == true ||
             (allowDiskLookup && next?.let {
-                localTrackResolver.findLocalTrackFile(it.id, it.artists.joinToString { artist -> artist.name }, it.title, getSelectedQuality())
+                localTrackResolver.findLocalTrackFile(it.id, it.artists.joinToString { artist -> artist.name }, it.title, getSelectedQuality(), it.version)
             } != null)
     }
 
@@ -109,7 +109,7 @@ internal class TrackPreloader(
 
             try {
                 val existingFilePath = withContext(DispatcherIO) {
-                    localTrackResolver.findLocalTrackFile(targetTrackId, cleanArtist, cleanTitle, selectedQuality)
+                    localTrackResolver.findLocalTrackFile(targetTrackId, cleanArtist, cleanTitle, selectedQuality, nextTrack.version)
                 }
 
                 if (existingFilePath != null) {
@@ -150,7 +150,6 @@ internal class TrackPreloader(
 
                 preloadedAudio = if (isRecordToDisk()) {
                     val filePath = audioWriter.save(targetTrackId, cleanTitle, cleanArtist, selectedQuality, audioData, coverUriForTags())
-                    localTrackResolver.invalidateCache()
                     onTrackSavedToDisk?.invoke()
                     println("⚡ [Предзагрузка] Трек '$cleanTitle' сохранен на диск: $filePath")
                     PreloadedAudio(targetTrackId, audioData = null, quality = selectedQuality, filePath = filePath)

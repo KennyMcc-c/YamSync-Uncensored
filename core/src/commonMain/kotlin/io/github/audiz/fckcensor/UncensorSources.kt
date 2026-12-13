@@ -207,7 +207,7 @@ object UncensorSources {
 
     /** Рефреш списка Invidious при старте плеера и далее раз в сутки. */
     fun startListRefresh(scope: CoroutineScope) {
-        if (listRefreshStarted) return
+        if (YoutubeEngines.installed != null || listRefreshStarted) return
         listRefreshStarted = true
         scope.launch {
             while (true) {
@@ -303,6 +303,10 @@ object UncensorSources {
      * кандидатов, тем выше шанс найти точное совпадение.
      */
     suspend fun searchAny(query: String): List<Candidate> = kotlinx.coroutines.coroutineScope {
+        if (YoutubeEngines.installed != null) {
+            // Bulk matching must not launch one Python process per candidate.
+            return@coroutineScope withTimeoutOrNull(6_000) { searchYtmCatalog(query) }.orEmpty()
+        }
         val parts = listOf(
             async { withTimeoutOrNull(12_000) { searchYtmCatalog(query) } },
             async { withTimeoutOrNull(12_000) { searchGeneralYouTube(query) } },
@@ -447,6 +451,19 @@ object UncensorSources {
 
     /** Быстрая диагностика доступности источников (для экрана настроек). */
     suspend fun probeSources(): String = kotlinx.coroutines.coroutineScope {
+        if (YoutubeEngines.installed != null) {
+            val hits = try {
+                withTimeoutOrNull(8_000) { YtmCatalog.searchTracks("NASA Apollo 11", limit = 3) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) { null }
+            val name = "YouTube Music"
+            return@coroutineScope when {
+                hits == null -> "Не удалось проверить поиск через $name"
+                hits.isEmpty() -> "Поиск через $name не вернул результатов"
+                else -> "Поиск через $name работает"
+            }
+        }
         fun probePool(pool: InstancePool, check: suspend (String) -> Boolean) = async {
             val hosts = pool.hosts().take(12)
             if (hosts.isEmpty()) return@async 0 to 0
@@ -706,7 +723,31 @@ object UncensorSources {
 
     // ---------------------------------------------------------------- потоки
 
-    suspend fun streamAny(videoId: String): AudioStream? {
+    internal suspend fun builtInAudio(videoId: String): AudioStream? =
+        YtmCatalog.getStream(videoId)?.let {
+            AudioStream(it.url, it.mimeType, it.bitrate, it.contentLength, it.userAgent)
+        }
+
+    suspend fun streamAny(videoId: String, interactive: Boolean = false): AudioStream? {
+        if (YoutubeEngines.installed != null) {
+            if (videoId.startsWith("ia:")) return withTimeoutOrNull(8_000) { streamArchive(videoId) }
+            // Exactly one engine per request. The alternative is a manual setting.
+            return try {
+                val engine = YoutubeEngines.audioEngine
+                when {
+                    engine == null -> withTimeoutOrNull(12_000) { builtInAudio(videoId) }
+                    interactive -> YoutubeRecovery.attempt("Воспроизведение", { engine.stream(videoId) }) {
+                        builtInAudio(videoId) ?: throw YoutubeFailure("fallback", "Аудио недоступно через InnerTube")
+                    }
+                    else -> engine.stream(videoId)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                YtmCatalog.lastError = e.message ?: "Не удалось получить аудио YouTube"
+                null
+            }
+        }
         // Прямой клиент и внешние резервы стартуют одновременно. Любой внешний
         // победитель предварительно открывает Range и читает аудиобайты, поэтому
         // быстрый JSON с мёртвой ссылкой не отменяет рабочий direct-поток.

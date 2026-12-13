@@ -407,6 +407,12 @@ object YtmCatalog {
         return null
     }
 
+    /** One song query. Video results are supplied independently by yt-dlp. */
+    suspend fun songVersions(query: String): List<YtmTrack> {
+        val response = searchResponse(query, PARAMS_SONGS) ?: error("YouTube Music не вернул каталог")
+        return collectRenderers(response.root).mapNotNull(::trackOf).distinctBy { it.videoId }.take(20)
+    }
+
     suspend fun searchTracks(query: String, limit: Int = 20, officialOnly: Boolean = true): List<YtmTrack> {
         if (query.isBlank()) return emptyList()
         // В меню альтернатив нужны и пользовательские загрузки YouTube, поэтому
@@ -920,6 +926,12 @@ object YtmCatalog {
             streaming["adaptiveFormats"]?.jsonArray.orEmpty()
     }
 
+    // A muxed video's bitrate includes the picture and cannot be compared to audio.
+    internal fun preferredAudio(streams: List<YtmStream>, mp4Only: Boolean): List<YtmStream> =
+        streams.filter { it.mimeType.startsWith("audio/", ignoreCase = true) }
+            .filter { !mp4Only || it.mimeType.contains("mp4", true) || it.mimeType.contains("aac", true) }
+            .sortedByDescending { it.bitrate }
+
     internal fun formatHasAudio(mimeType: String): Boolean {
         val mime = mimeType.lowercase()
         // Progressive itag 18 — video/mp4, но содержит дорожку AAC. Отбрасываем
@@ -1099,12 +1111,9 @@ object YtmCatalog {
             )
         }
         // AAC/MP4 предпочтительнее для Android и обязателен для системного AVPlayer на iOS.
-        val aac = audioStreams.filter { "mp4" in it.mimeType || "aac" in it.mimeType }
-            .sortedByDescending { it.bitrate }
-        val other = audioStreams.filter { it !in aac }.sortedByDescending { it.bitrate }
-        val candidates = if (platformRequiresMp4Audio) aac else aac + other
+        val candidates = preferredAudio(audioStreams, platformRequiresMp4Audio)
         if (candidates.isEmpty()) {
-            return PlayerAttempt(ctx.name, null, "${ctx.name}: нет AAC/MP4-потока для AVPlayer")
+            return PlayerAttempt(ctx.name, null, "${ctx.name}: нет совместимой отдельной аудиодорожки")
         }
         val probeErrors = ArrayList<String>()
         for (candidate in candidates.take(4)) {

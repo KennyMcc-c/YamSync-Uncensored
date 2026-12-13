@@ -115,9 +115,9 @@ class DownloadManagerTest {
                 expectedDurationMs = 180_000L,
             )
 
-            assertNull(result)
+            assertTrue(result is io.github.audiz.download.TrackDownloadFailure)
             assertTrue(audio.exists())
-            assertTrue(manager.lastTrackDownloadFailure?.message?.contains("Файл не удалён") == true)
+            assertTrue(result.message.contains("Файл не удалён"))
         } finally {
             directory.deleteRecursively()
         }
@@ -229,7 +229,7 @@ class DownloadManagerTest {
 
             manager.incrementDownloadVersion()
 
-            assertEquals(target.absolutePath, manager.getDownloadedTrackPath("Artist", "Track"))
+            assertEquals(target, manager.getDownloadedTrackPath("Artist", "Track")?.let { File(it) })
             assertEquals(1, manager.downloadVersion)
         } finally {
             directory.deleteRecursively()

@@ -43,7 +43,7 @@ import io.github.audiz.tracklist.TrackListScrollRequest
 
 @Composable
 private fun LazyListState.OnBottomReached(buffer: Int = 2, onLoadMore: () -> Unit) {
-    val shouldLoadMore = remember {
+    val shouldLoadMore = remember(this, buffer) {
         derivedStateOf {
             val layoutInfo = layoutInfo
             val totalItemsNumber = layoutInfo.totalItemsCount
@@ -51,7 +51,7 @@ private fun LazyListState.OnBottomReached(buffer: Int = 2, onLoadMore: () -> Uni
             totalItemsNumber > 1 && lastVisibleItemIndex >= (totalItemsNumber - buffer)
         }
     }
-    LaunchedEffect(shouldLoadMore.value) {
+    LaunchedEffect(this, shouldLoadMore.value) {
         if (shouldLoadMore.value) onLoadMore()
     }
 }
@@ -139,10 +139,6 @@ fun ArtistTracksList(
     onOpenFavoriteAlbum: ((ArtistAlbumBrief) -> Unit)? = null,
     onUnlikeArtist: ((FullArtistInfo) -> Unit)? = null,
     onUnlikeAlbum: ((ArtistAlbumBrief) -> Unit)? = null,
-    // FckCensor: расцензуренные (explicit) альбомы по френдли-тегу
-    explicitAlbums: List<ArtistAlbumBrief> = emptyList(),
-    explicitAlbumsLoading: Boolean = false,
-    onOpenExplicitAlbum: ((ArtistAlbumBrief) -> Unit)? = null,
     // FckCensor: сердечко лайка открытого исполнителя Deezer (в шапке)
     dzArtistLike: DeezerLikesStore.DzArtist? = null,
     isDzArtistLiked: (Long) -> Boolean = { false },
@@ -150,46 +146,41 @@ fun ArtistTracksList(
     ytmArtistLike: io.github.audiz.YtmLikesStore.YtArtist? = null,
     isYtmArtistLiked: (String) -> Boolean = { false },
     onToggleYtmArtistLike: (() -> Unit)? = null,
-    // FckCensor: торрент — пункты меню трека и вкладка «Торрент» в лайках
     // FckCensor: запрос для кнопки «С торрента» (исполнитель или альбом на экране)
     torrentQuery: String = "",
     torrentMenuItems: (@Composable (track: FullTrackInfo, dismiss: () -> Unit) -> Unit)? = null,
-    onPlayTorrentTrack: ((io.github.audiz.TorrentLikesStore.TrTrack) -> Unit)? = null,
     onOpenTorrentSearch: ((String) -> Unit)? = null,
-    onUnlikeTorrentTrack: ((io.github.audiz.TorrentLikesStore.TrTrack) -> Unit)? = null,
-    onUnlikeTorrentArtist: ((io.github.audiz.TorrentLikesStore.TrArtist) -> Unit)? = null,
-    onUnlikeTorrentAlbum: ((io.github.audiz.TorrentLikesStore.TrAlbum) -> Unit)? = null,
 ) {
-    val listState = rememberLazyListState()
+    val showAlbums = !likesTabsEnabled && (artistAlbums.isNotEmpty() || artistAlbumsLoading)
+    // Only the lazy list counts the album strip. Track indices in the queue stay zero-based.
+    val firstTrackIndex = if (showAlbums) 1 else 0
+    val listState = key(listIdentity) { rememberLazyListState() }
     val visibleTrackIndices by listState.rememberVisiblePlaylistTrackIndices()
-    listState.OnBottomReached { if (canLoadMore) onLoadMore() }
+    if (tracks.isNotEmpty()) {
+        listState.OnBottomReached { if (canLoadMore) onLoadMore() }
+    }
 
-    // v1.9.1: при уходе в альбом позиция списка запоминается, при возврате
-    // «назад» — восстанавливается. currentKey через rememberUpdatedState,
-    // чтобы гонки переключения экрана писали в слот НОВОГО экрана, а не
-    // затирали позицию родительского списка уехавшим в ноль индексом.
     if (listIdentity.isNotBlank()) {
-        val currentKey by rememberUpdatedState(listIdentity)
-        LaunchedEffect(listIdentity) {
+        LaunchedEffect(listIdentity, listState) {
             savedListScrollPositions[listIdentity]?.let { (idx, off) ->
-                if (idx in tracks.indices || (tracks.isEmpty() && idx == 0)) {
+                if (idx == 0 || idx in 0 until (tracks.size + firstTrackIndex)) {
                     listState.scrollToItem(idx, off)
                 }
             }
             if (savedListScrollPositions.size > 60) savedListScrollPositions.clear()
-            snapshotFlow { currentKey to (listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset) }
-                .collect { (key, pos) -> savedListScrollPositions[key] = pos }
+            snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
+                .collect { pos -> savedListScrollPositions[listIdentity] = pos }
         }
     }
 
     val scrollTargetIndex = scrollToTrackRequest?.let { request ->
         tracks.indexOfFirst { PlaybackQueueManager.isSameTrack(it, request.trackId) }
     } ?: -1
-    LaunchedEffect(scrollToTrackRequest, scrollTargetIndex, tracks.size, isLoading, canLoadMore) {
+    LaunchedEffect(scrollToTrackRequest, scrollTargetIndex, firstTrackIndex, tracks.size, isLoading, canLoadMore) {
         val request = scrollToTrackRequest ?: return@LaunchedEffect
         when {
             scrollTargetIndex >= 0 -> {
-                listState.scrollToItem(scrollTargetIndex)
+                listState.scrollToItem(firstTrackIndex + scrollTargetIndex)
                 onScrollToTrackHandled(request)
             }
             isLoading -> Unit
@@ -324,7 +315,7 @@ fun ArtistTracksList(
                 Spacer(modifier = Modifier.width(8.dp))
                 TopBarIconButton(
                     icon = Icons.Filled.DownloadForOffline,
-                    contentDescription = "С торрента: найти раздачи для этого экрана",
+                    contentDescription = "Найти на трекерах",
                     outlined = true,
                     onClick = { onOpenTorrentSearch(torrentQuery) },
                 )
@@ -362,13 +353,13 @@ fun ArtistTracksList(
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
             ) {
                 TabRow(
-                    selectedTabIndex = likesTab.coerceIn(0, 4),
+                    selectedTabIndex = likesTab.coerceIn(0, 2),
                     modifier = Modifier.fillMaxWidth(),
                     containerColor = Color.Transparent,
                     contentColor = MaterialTheme.colorScheme.primary,
                     divider = {},
                 ) {
-                    val tabLabels = listOf("Треки", "Артисты", "Альбомы", "Explicit", "Торрент")
+                    val tabLabels = listOf("Треки", "Артисты", "Альбомы")
                     tabLabels.forEachIndexed { index, label ->
                         Tab(
                             selected = likesTab == index,
@@ -389,85 +380,58 @@ fun ArtistTracksList(
             }
         }
 
-        // Альбомы исполнителя — только на странице исполнителя,
-        // на экране «Мне нравится» (likesTabsEnabled) ряд не показываем
-        if (!likesTabsEnabled && (artistAlbums.isNotEmpty() || artistAlbumsLoading)) {
-            ArtistAlbumsRow(
-                albums = artistAlbums,
-                loading = artistAlbumsLoading,
-                onAlbumClick = onArtistAlbumClick,
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-        }
-
         BoxWithConstraints(modifier = Modifier.fillMaxWidth().weight(1f)) {
             // Вкладки «Исполнители»/«Альбомы» экрана «Мне нравится» — данные из Яндекс Музыки
-            if (likesTabsEnabled && likesTab == 4) {
-                TorrentLikesTab(
-                    onPlayTrack = onPlayTorrentTrack,
-                    onOpenSearch = onOpenTorrentSearch,
-                    onUnlikeTrack = onUnlikeTorrentTrack,
-                    onUnlikeArtist = onUnlikeTorrentArtist,
-                    onUnlikeAlbum = onUnlikeTorrentAlbum,
-                    contentPadding = contentPadding,
-                )
-                return@BoxWithConstraints
-            }
             if (likesTabsEnabled && likesTab != 0) {
                 LikesFavoritesTab(
                     tab = likesTab,
                     artists = favoriteArtists,
-                    albums = if (likesTab == 3) explicitAlbums else favoriteAlbums,
-                    loading = if (likesTab == 3) explicitAlbumsLoading else favoritesLoading,
+                    albums = favoriteAlbums,
+                    loading = favoritesLoading,
                     onOpenArtist = onOpenFavoriteArtist,
-                    onOpenAlbum = if (likesTab == 3) onOpenExplicitAlbum else onOpenFavoriteAlbum,
+                    onOpenAlbum = onOpenFavoriteAlbum,
                     onUnlikeArtist = onUnlikeArtist,
-                    onUnlikeAlbum = if (likesTab == 3) null else onUnlikeAlbum,
+                    onUnlikeAlbum = onUnlikeAlbum,
                     contentPadding = contentPadding,
                 )
                 return@BoxWithConstraints
             }
 
             val narrowRows = maxWidth < 360.dp
-            if (tracks.isEmpty()) {
-                if (isLoading) {
-                    Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(36.dp),
-                                color = MaterialTheme.colorScheme.primary
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = contentPadding,
+            ) {
+                if (showAlbums) {
+                    item(key = "albums") {
+                        Column(Modifier.padding(bottom = 4.dp)) {
+                            ArtistAlbumsRow(
+                                albums = artistAlbums,
+                                loading = artistAlbumsLoading,
+                                onAlbumClick = onArtistAlbumClick,
                             )
+                        }
+                    }
+                }
+                if (tracks.isEmpty()) {
+                    item(key = "empty") {
+                        val area = if (showAlbums) Modifier.fillMaxWidth().padding(vertical = 16.dp)
+                            else Modifier.fillParentMaxSize()
+                        Column(
+                            modifier = area,
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+                        ) {
+                            if (isLoading) CircularProgressIndicator(modifier = Modifier.size(36.dp))
                             Text(
-                                text = "Загрузка треков...",
+                                text = if (isLoading) "Загрузка треков…" else "Треков не найдено",
                                 style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                     }
                 } else {
-                    Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = "Треков не найдено",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-            } else {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = contentPadding,
-                ) {
                     itemsIndexed(tracks, key = { index, track -> "${track.id}_$index" }) { index, track ->
                         val artistsString = track.artists.joinToString { it.name }
                         val isCurrentTrackActive = (isPlaying || isPaused) &&
@@ -475,8 +439,9 @@ fun ArtistTracksList(
                         val isCurrentTrackPlaying = isCurrentTrackActive && isPlaying && !isPaused && isPlaybackQueue
                         val isHighlighted = highlightedTrackId != null && PlaybackQueueManager.isSameTrack(track, highlightedTrackId)
                         val chartPos = chartPositions[track.id] ?: chartPositions[track.id.substringBefore(":")]
-                        val loadThumbnail by remember(index, listState) {
-                            derivedStateOf { index in visibleTrackIndices }
+                        val rowIndex = firstTrackIndex + index
+                        val loadThumbnail by remember(rowIndex, listState) {
+                            derivedStateOf { rowIndex in visibleTrackIndices }
                         }
                         PlaylistTrackRow(
                             track = track,
@@ -510,15 +475,14 @@ fun ArtistTracksList(
                         }
                     }
                 }
-
-                PlatformScrollbar(
-                    modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight(),
-                    state = listState
-                )
             }
+
+            PlatformScrollbar(
+                modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight(),
+                state = listState,
+            )
         }
     }
-
 }
 
 /** Вкладки «Исполнители»/«Альбомы» экрана «Мне нравится» — данные подгружаются из Яндекс Музыки. */
@@ -554,14 +518,13 @@ private fun LikesFavoritesTab(
                 )
             }
         }
-        (tab == 1 && artists.isEmpty()) || (tab == 2 && albums.isEmpty()) || (tab == 3 && albums.isEmpty()) -> Box(
+        (tab == 1 && artists.isEmpty()) || (tab == 2 && albums.isEmpty()) -> Box(
             modifier = Modifier.fillMaxSize(),
             contentAlignment = Alignment.Center,
         ) {
             Text(
                 text = when (tab) {
                     1 -> "Любимых исполнителей пока нет.\nЛайкни исполнителя в поиске (сердечко в строке)."
-                    3 -> "Расцензуренные альбомы по френдли-тегу не найдены.\nПроверь подключение или обнови позже."
                     else -> "Любимых альбомов пока нет.\nЛайкни альбом в поиске (сердечко в строке)."
                 },
                 style = MaterialTheme.typography.bodyMedium,
@@ -599,7 +562,7 @@ private fun LikesFavoritesTab(
                         coverUrl = album.coverUri,
                         coverType = ContentType.ALBUM,
                         typeLabel = listOfNotNull(
-                            if (tab == 3) "Explicit" else "Альбом",
+                            "Альбом",
                             album.year?.takeIf { it > 0 }?.toString(),
                         ).joinToString(" · "),
                         typeColor = MaterialTheme.colorScheme.secondary,
@@ -618,125 +581,6 @@ private fun LikesFavoritesTab(
                         } else null,
                     )
                 }
-            }
-        }
-    }
-}
-
-/** Вкладка «Торрент» экрана «Мне нравится»: лайкнутые с торрента треки,
- *  исполнители и альбомы (TorrentLikesStore, локально, без синхронизации). */
-@Composable
-private fun TorrentLikesTab(
-    onPlayTrack: ((io.github.audiz.TorrentLikesStore.TrTrack) -> Unit)?,
-    onOpenSearch: ((String) -> Unit)?,
-    onUnlikeTrack: ((io.github.audiz.TorrentLikesStore.TrTrack) -> Unit)?,
-    onUnlikeArtist: ((io.github.audiz.TorrentLikesStore.TrArtist) -> Unit)?,
-    onUnlikeAlbum: ((io.github.audiz.TorrentLikesStore.TrAlbum) -> Unit)?,
-    contentPadding: PaddingValues,
-) {
-    val store = io.github.audiz.TorrentLikesStore
-    if (store.tracks.isEmpty() && store.artists.isEmpty() && store.albums.isEmpty()) {
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text(
-                text = "Здесь появятся скачанные торрент-раздачи.\n" +
-                    "Открой ⋮ у трека → «Скачать с торрента».\n" +
-                    "После скачивания запускается только локальный файл.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        return
-    }
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = contentPadding,
-    ) {
-        if (store.tracks.isNotEmpty()) {
-            item(key = "tr_head_t") {
-                Text(
-                    "Треки",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-                )
-            }
-            items(store.tracks, key = { "trt_${it.trackId}" }) { t ->
-                CompactEntityRow(
-                    title = t.title.ifBlank { "Без названия" },
-                    coverUrl = t.coverUrl,
-                    coverType = ContentType.ALBUM,
-                    typeLabel = "Торрент",
-                    typeColor = MaterialTheme.colorScheme.tertiary,
-                    meta = listOfNotNull(t.artist.takeIf { it.isNotBlank() }),
-                    onClick = { onPlayTrack?.invoke(t) },
-                    trailing = onUnlikeTrack?.let { unlike ->
-                        {
-                            LikeHeart(liked = true, contentDescription = "Убрать из торрента-лайков") {
-                                unlike(t)
-                            }
-                        }
-                    },
-                )
-            }
-        }
-        if (store.artists.isNotEmpty()) {
-            item(key = "tr_head_a") {
-                Text(
-                    "Исполнители",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-                )
-            }
-            items(store.artists, key = { "tra_${it.name.hashCode()}" }) { a ->
-                CompactEntityRow(
-                    title = a.name,
-                    coverUrl = null,
-                    coverType = ContentType.ARTIST,
-                    typeLabel = "Торрент",
-                    typeColor = MaterialTheme.colorScheme.tertiary,
-                    meta = emptyList(),
-                    onClick = { onOpenSearch?.invoke(a.name) },
-                    trailing = onUnlikeArtist?.let { unlike ->
-                        {
-                            LikeHeart(liked = true, contentDescription = "Убрать из торрента-лайков") {
-                                unlike(a)
-                            }
-                        }
-                    },
-                )
-            }
-        }
-        if (store.albums.isNotEmpty()) {
-            item(key = "tr_head_al") {
-                Text(
-                    "Альбомы",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-                )
-            }
-            items(store.albums, key = { "tral_${(it.title + it.artist).hashCode()}" }) { a ->
-                CompactEntityRow(
-                    title = a.title.ifBlank { "Без названия" },
-                    coverUrl = null,
-                    coverType = ContentType.ALBUM,
-                    typeLabel = "Торрент",
-                    typeColor = MaterialTheme.colorScheme.tertiary,
-                    meta = listOfNotNull(a.artist.takeIf { it.isNotBlank() }),
-                    onClick = {
-                        onOpenSearch?.invoke(
-                            listOfNotNull(a.artist.takeIf { it.isNotBlank() }, a.title).joinToString(" ")
-                        )
-                    },
-                    trailing = onUnlikeAlbum?.let { unlike ->
-                        {
-                            LikeHeart(liked = true, contentDescription = "Убрать из торрента-лайков") {
-                                unlike(a)
-                            }
-                        }
-                    },
-                )
             }
         }
     }

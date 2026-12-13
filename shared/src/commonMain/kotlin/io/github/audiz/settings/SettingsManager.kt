@@ -7,7 +7,6 @@ import io.github.audiz.AppConfigKeys
 import io.github.audiz.YandexCookieService
 import io.github.audiz.api.MusicRepository
 import io.github.audiz.getDefaultMusicDir
-import io.github.audiz.getPlatform
 import io.github.audiz.loadAppConfig
 import io.github.audiz.loadMusicStoragePath
 import io.github.audiz.localFileExists
@@ -17,6 +16,10 @@ import io.github.audiz.saveMusicStoragePath
 import io.github.audiz.saveSessionToken
 
 private val interfaceModes = setOf("mobile", "desktop", "car")
+
+// Keep the stored "car" value so existing user preferences remain valid.
+internal fun initialInterfaceMode(saved: String?): String =
+    saved?.takeIf { it in interfaceModes } ?: "mobile"
 
 class SettingsManager(
     private val repository: MusicRepository,
@@ -61,7 +64,7 @@ class SettingsManager(
         private set
 
     var uiMode by mutableStateOf(
-        loadAppConfig(AppConfigKeys.UI_MODE)?.takeIf { it in interfaceModes } ?: "mobile"
+        initialInterfaceMode(loadAppConfig(AppConfigKeys.UI_MODE))
     )
         private set
 

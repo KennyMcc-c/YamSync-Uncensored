@@ -225,7 +225,23 @@ private fun publishTrackFile(part: File, outputFile: File) {
     }
 }
 
-private fun writeTrackAtomically(outputFile: File, bytes: ByteArray): File {
+actual fun canWriteMusicFolder(path: String): Boolean {
+    val directory = File(path)
+    if (!directory.isAbsolute || !directory.isDirectory) return false
+    return try {
+        val probe = File.createTempFile("yamsync-folder-", ".mp3", directory)
+        try {
+            probe.outputStream().use { it.write(0) }
+        } finally {
+            probe.delete()
+        }
+        true
+    } catch (_: Exception) {
+        false
+    }
+}
+
+private fun writeTrackAtomically(outputFile: File, bytes: ByteArray, expectedDurationMs: Long): File {
     val parent = outputFile.parentFile ?: throw IllegalArgumentException("Не указана папка для сохранения")
     if (!parent.exists() && !parent.mkdirs() && !parent.isDirectory) {
         throw IllegalStateException("Не удалось создать папку: ${parent.absolutePath}")
@@ -239,6 +255,7 @@ private fun writeTrackAtomically(outputFile: File, bytes: ByteArray): File {
         }
         val inspection = inspectLocalAudioFile(part.absolutePath)
         if (!inspection.isValid) throw IllegalStateException(inspection.error)
+        io.github.audiz.download.audioDurationMismatchError(expectedDurationMs, inspection.durationMs)?.let { error(it) }
         // Android/Linux renameTo атомарно заменяет файл в той же файловой системе.
         // Если платформа этого не позволяет, прежняя версия сначала уходит в backup
         // и восстанавливается при ошибке, а не удаляется до успешной публикации.
@@ -254,11 +271,12 @@ actual fun saveVerifiedTrackFile(
     artist: String,
     fileName: String,
     bytes: ByteArray,
+    expectedDurationMs: Long,
 ): LocalAudioFileInfo {
     val cleanArtist = sanitizeDirName(artist.ifBlank { "Unknown Artist" })
     val outputFile = File(File(basePath, cleanArtist), sanitizeKeepSpaces(fileName))
     val saved = try {
-        writeTrackAtomically(outputFile, bytes)
+        writeTrackAtomically(outputFile, bytes, expectedDurationMs)
     } catch (e: Exception) {
         if (!isStorageWritePermissionFailure(e)) throw e
         val fallbackBase = storageFallbackBase(basePath) ?: throw e
@@ -266,7 +284,7 @@ actual fun saveVerifiedTrackFile(
             "MusicStorage",
             "Android запретил запись в ${outputFile.absolutePath}; сохраняю в папку приложения: $fallbackBase",
         )
-        writeTrackAtomically(File(File(fallbackBase, cleanArtist), outputFile.name), bytes)
+        writeTrackAtomically(File(File(fallbackBase, cleanArtist), outputFile.name), bytes, expectedDurationMs)
     }
     io.github.audiz.player.LocalTrackResolver.invalidateAllCaches()
     val inspected = inspectLocalAudioFile(saved.absolutePath)
@@ -516,6 +534,12 @@ private fun musicScanRoots(basePath: String): List<File> {
         .distinctBy { runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) }
 }
 
+private fun downloadDisplayName(file: File): String =
+    if ("/Torrent/" in file.invariantSeparatorsPath) file.nameWithoutExtension
+    else io.github.audiz.player.titleWithoutDownloadId(file.nameWithoutExtension)
+
+private val temporaryDownloadName = Regex("""yam-download\.-?\d+\.part\.[a-z0-9]+""", RegexOption.IGNORE_CASE)
+
 actual fun scanDownloadedTrackPaths(basePath: String): List<String> {
     val rootDirs = musicScanRoots(basePath).filter { it.exists() && it.isDirectory }
     if (rootDirs.isEmpty()) return emptyList()
@@ -523,7 +547,7 @@ actual fun scanDownloadedTrackPaths(basePath: String): List<String> {
     return rootDirs.flatMap { rootDir ->
         try {
             rootDir.walkTopDown()
-                .filter { it.isFile && it.extension.lowercase() in supportedExtensions }
+                .filter { it.isFile && it.extension.lowercase() in supportedExtensions && !temporaryDownloadName.matches(it.name) }
                 .map { it.absolutePath.replace('\\', '/') }
                 .toList()
         } catch (_: Throwable) {
@@ -546,7 +570,7 @@ actual fun scanDownloadedTracks(basePath: String): List<FullTrackInfo> {
     try {
         val audioFiles = rootDirs.flatMap { rootDir ->
             rootDir.walkTopDown()
-                .filter { it.isFile && it.extension.lowercase() in supportedExtensions }
+                .filter { it.isFile && it.extension.lowercase() in supportedExtensions && !temporaryDownloadName.matches(it.name) }
                 .toList()
         }.distinctBy { runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) }
 
@@ -554,7 +578,7 @@ actual fun scanDownloadedTracks(basePath: String): List<FullTrackInfo> {
             try {
             fileLengths[file.absolutePath] = file.length()
             val meta = io.github.audiz.util.AudioHeaderParser.extractAudioMetadata(file)
-            val rawName = file.nameWithoutExtension
+            val rawName = downloadDisplayName(file)
             var artist = meta.artist?.takeIf { it.isNotBlank() } ?: ""
             var title = meta.title?.takeIf { it.isNotBlank() } ?: rawName
 
@@ -586,6 +610,7 @@ actual fun scanDownloadedTracks(basePath: String): List<FullTrackInfo> {
             val isHQ = normalizedPath.contains("/HQ/", ignoreCase = true) || normalizedPath.endsWith("/HQ", ignoreCase = true)
             val isLQ = normalizedPath.contains("/LQ/", ignoreCase = true) || normalizedPath.endsWith("/LQ", ignoreCase = true)
             val albumQuality = when {
+                "/Torrent/" in normalizedPath -> "Скачано (торрент)"
                 isYamSync -> "YamSync (P2P)"
                 isHQ -> "Скачано (HQ)"
                 isLQ -> "Скачано (LQ)"
@@ -620,6 +645,11 @@ actual fun scanDownloadedTracks(basePath: String): List<FullTrackInfo> {
 
     // Дедупликация: если один и тот же трек есть и в HQ, и в LQ — выбираем версию HQ (или с большим размером)
     val deduplicated = foundTracks.groupBy { track ->
+        val path = track.realId.orEmpty().replace('\\', '/')
+        // Different torrents, versions and manual choices can share the same audio tags.
+        if ("/Torrent/" in path) return@groupBy "torrent" to path
+        val name = path.substringAfterLast('/').substringBeforeLast('.')
+        if (io.github.audiz.player.titleWithoutDownloadId(name) != name) return@groupBy "file" to name
         val artistKey = track.artists.firstOrNull()?.name?.trim()?.lowercase() ?: ""
         val titleKey = track.title.trim().lowercase()
         artistKey to titleKey
@@ -719,7 +749,7 @@ actual fun getTracksFromLocalPaths(paths: List<String>): List<FullTrackInfo> {
             continue
         }
         val meta = io.github.audiz.util.AudioHeaderParser.extractAudioMetadata(file)
-        val rawName = file.nameWithoutExtension
+        val rawName = downloadDisplayName(file)
         var artist = meta.artist?.takeIf { it.isNotBlank() } ?: "Unknown Artist"
         var title = meta.title?.takeIf { it.isNotBlank() } ?: rawName
         if (meta.title.isNullOrBlank() || meta.artist.isNullOrBlank()) {
@@ -930,6 +960,14 @@ actual fun deleteTrackFile(basePath: String, artist: String, trackTitle: String,
 
 actual fun clearAllDownloadedMusic(basePath: String): Int {
     if (basePath.isBlank()) return 0
+    // A user-selected folder can be a whole existing library. Without an ownership
+    // index, bulk removal on Android is safe only within dedicated app directories.
+    if (getPlatform().name.startsWith("Android")) {
+        val selected = File(basePath).canonicalFile
+        check(additionalMusicStorageDirs().any { File(it).canonicalFile == selected }) {
+            "Для выбранной папки массовое удаление недоступно. Удаляйте треки по одному."
+        }
+    }
     var count = 0
     val audioExtensions = LOCAL_AUDIO_EXTENSIONS
     try {
