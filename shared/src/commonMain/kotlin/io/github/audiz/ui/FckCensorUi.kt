@@ -23,6 +23,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -52,11 +53,9 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun FckCensorSettings(state: SettingsState, actions: SettingsActions) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("Расцензурирование", style = MaterialTheme.typography.titleMedium)
+        Text("Версии треков", style = MaterialTheme.typography.titleMedium)
         Text(
-            "Убирает «чистую» цензуру из треков Яндекс Музыки. Агрессивный режим ищет " +
-                "нецензурные версии на YouTube через ретрансляторы (Piped, Invidious, Cobalt) — " +
-                "подмена срабатывает не мгновенно, а при первом воспроизведении трека.",
+            "Автозамена только по ID трека Яндекса. Поиск на YouTube — вручную через «Другие версии» в плеере. Выбранная версия имеет приоритет.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -94,7 +93,7 @@ internal fun FckCensorSettings(state: SettingsState, actions: SettingsActions) {
             ) {
                 Icon(Icons.Filled.Search, contentDescription = null)
                 Spacer(Modifier.padding(2.dp))
-                Text(if (state.fckProbeInProgress) "Проверка…" else "Проверить источники")
+                Text(if (state.fckProbeInProgress) "Проверка…" else "Проверить поиск")
             }
             OutlinedButton(
                 onClick = actions.onResetFckMatchCache,
@@ -115,7 +114,7 @@ internal fun FckCensorSettings(state: SettingsState, actions: SettingsActions) {
 
         if (state.fckRecentReplacements.isNotEmpty()) {
             Spacer(Modifier.height(4.dp))
-            Text("Расцензурировано в этой сессии", style = MaterialTheme.typography.labelLarge)
+            Text("Замены за сеанс", style = MaterialTheme.typography.labelLarge)
             Column(
                 Modifier
                     .heightIn(max = 180.dp)
@@ -132,34 +131,6 @@ internal fun FckCensorSettings(state: SettingsState, actions: SettingsActions) {
             }
         }
 
-        Spacer(Modifier.height(4.dp))
-        Text(
-            "Вход в аккаунты Deezer и Google Music вынесен в отдельную вкладку настроек " +
-                "«Вход в Deezer и Google Music».",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
-}
-
-/**
- * Отдельная вкладка настроек «Вход в Deezer и Google Music» (запрос Якова):
- * оба аккаунта в одном месте, инструкции написаны под ТЕЛЕФОН (без F12).
- */
-@Composable
-internal fun AccountsSettings() {
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(
-            "Здесь входят аккаунты каталогов Deezer и YouTube Music. " +
-                "Важно: если у тебя VPN с выбором приложений (per-app), " +
-                "добавь туда YamSync — иначе приложение ходит в обход VPN " +
-                "и Google/Deezer для него остаются заблокированными.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        DeezerAccountBlock()
-        Spacer(Modifier.height(12.dp))
-        YtmAccountBlock()
     }
 }
 
@@ -169,7 +140,8 @@ internal fun AccountsSettings() {
  * 30-секундные превью и подбор с внешних источников, как раньше.
  */
 @Composable
-private fun DeezerAccountBlock() {
+internal fun DeezerAccountBlock() {
+    var manual by remember { mutableStateOf(false) }
     var loggedIn by remember { mutableStateOf(DeezerGateway.isLoggedIn) }
     var userName by remember { mutableStateOf(DeezerGateway.currentUserName) }
     var arl by remember { mutableStateOf("") }
@@ -201,11 +173,9 @@ private fun DeezerAccountBlock() {
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("Deezer-аккаунт", style = MaterialTheme.typography.titleMedium)
+        Text("Аккаунт Deezer", style = MaterialTheme.typography.titleMedium)
         Text(
-            "С аккаунтом треки Deezer играют ПОЛНОСТЬЮ с самого Deezer " +
-                "(бесплатный аккаунт — MP3 128 кбит/с, премиум — выше). " +
-                "Без аккаунта — только 30-секундные превью.",
+            "Без входа доступны фрагменты. Полные треки и качество зависят от доступа аккаунта.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -231,48 +201,47 @@ private fun DeezerAccountBlock() {
                 enabled = !busy,
                 modifier = Modifier.pointerHoverIcon(PointerIcon.Hand),
             ) {
-                Text("Войти через браузер (почта; Google может быть заблокирован)")
+                Text("Войти в Deezer")
             }
             Text(
-                "Кнопка «Войти через Google» на странице Deezer может не сработать " +
-                    "(Google блокирует встроенные браузеры) — тогда войди по ПОЧТЕ " +
-                    "и паролю Deezer.\n" +
-                    "Способ 2 — вручную, с ТЕЛЕФОНА: поставь бесплатный Kiwi Browser " +
-                    "(в нём есть инструменты разработчика) → открой deezer.com и войди " +
-                    "в аккаунт → ⋮ меню → «Инструменты разработчика» → вкладка " +
-                    "«Хранилище/Application» → Cookies → deezer.com → найди «arl» → " +
-                    "долгий тап по значению → Copy. Вставь сюда. " +
-                    "С компьютера проще: F12 → Application → Cookies → arl.",
+                "Если вход через Google не работает, используйте почту и пароль на странице Deezer.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            OutlinedTextField(
-                value = arl,
-                onValueChange = { arl = it; error = null },
-                label = { Text("ARL-токен") },
-                singleLine = true,
-                enabled = !busy,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Button(
-                onClick = {
-                    scope.launch {
-                        busy = true
-                        val ok = runCatching { DeezerGateway.loginWithArl(arl) }.getOrDefault(false)
-                        busy = false
-                        if (ok) {
-                            loggedIn = true
-                            userName = DeezerGateway.currentUserName
-                            arl = ""
-                        } else {
-                            error = "Не удалось войти: токен недействителен или нет сети/VPN"
+            TextButton(onClick = {
+                manual = !manual
+                if (!manual) arl = ""
+            }) { Text(if (manual) "Скрыть ручной вход" else "Ручной вход") }
+            if (manual) {
+                OutlinedTextField(
+                    value = arl,
+                    onValueChange = { arl = it; error = null },
+                    label = { Text("ARL-токен") },
+                    singleLine = true,
+                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Button(
+                    onClick = {
+                        scope.launch {
+                            busy = true
+                            val ok = runCatching { DeezerGateway.loginWithArl(arl) }.getOrDefault(false)
+                            busy = false
+                            if (ok) {
+                                loggedIn = true
+                                userName = DeezerGateway.currentUserName
+                                arl = ""
+                            } else {
+                                error = "Не удалось войти: токен недействителен или нет сети/VPN"
+                            }
                         }
-                    }
-                },
-                enabled = !busy && arl.isNotBlank(),
-                modifier = Modifier.pointerHoverIcon(PointerIcon.Hand),
-            ) {
-                Text(if (busy) "Вход…" else "Войти по токену")
+                    },
+                    enabled = !busy && arl.isNotBlank(),
+                    modifier = Modifier.pointerHoverIcon(PointerIcon.Hand),
+                ) {
+                    Text(if (busy) "Вход…" else "Войти по токену")
+                }
             }
             error?.let {
                 Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
@@ -290,7 +259,8 @@ private fun DeezerAccountBlock() {
  * 3) ручная вставка cookie-строки.
  */
 @Composable
-private fun YtmAccountBlock() {
+internal fun YtmAccountBlock() {
+    var manual by remember { mutableStateOf(false) }
     var authorized by remember { mutableStateOf(YtmCatalog.isAuthorized) }
     var cookie by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
@@ -332,7 +302,7 @@ private fun YtmAccountBlock() {
                     // приложение в него не входит — объясняем прямо.
                     error = "Соединение с google.com сорвалось (похоже на блокировку провайдером). " +
                         "Если VPN включён, а тут всё равно ошибка — в настройках VPN-приложения " +
-                        "добавь YamSync в список приложений, которые идут через VPN, и повтори."
+                        "добавь приложение в список приложений, которые идут через VPN, и повтори."
                     deviceBusy = false
                     return@launch
                 }
@@ -392,10 +362,9 @@ private fun YtmAccountBlock() {
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("YouTube Music-аккаунт", style = MaterialTheme.typography.titleMedium)
+        Text("Аккаунт YouTube Music", style = MaterialTheme.typography.titleMedium)
         Text(
-            "С аккаунтом треки из каталога YouTube Music играют напрямую и стабильнее. " +
-                "Подойдёт обычный бесплатный Google-аккаунт.",
+            "Вход нужен только для функций встроенного клиента. yt-dlp не использует этот аккаунт.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -414,7 +383,7 @@ private fun YtmAccountBlock() {
         } else {
             if (deviceUserCode != null) {
                 Text(
-                    "Открой в любом браузере (на этом телефоне или ПК):",
+                    "Откройте страницу в браузере",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 Text(
@@ -422,7 +391,7 @@ private fun YtmAccountBlock() {
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.primary,
                 )
-                Text("и введи код:", style = MaterialTheme.typography.bodySmall)
+                Text("и введите код", style = MaterialTheme.typography.bodySmall)
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -443,7 +412,7 @@ private fun YtmAccountBlock() {
                     }
                 }
                 Text(
-                    "Ожидаю подтверждения… окно можно закрыть, вход продолжится.",
+                    "Ожидаем подтверждения в браузере.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -464,13 +433,10 @@ private fun YtmAccountBlock() {
                     enabled = !deviceBusy,
                     modifier = Modifier.pointerHoverIcon(PointerIcon.Hand),
                 ) {
-                    Text(if (deviceBusy) "Запрашиваю код…" else "Войти по коду (как на ТВ)")
+                    Text(if (deviceBusy) "Запрашиваю код…" else "Войти по коду")
                 }
                 Text(
-                    "Способ 1 (надёжный): приложение покажет код, ты вводишь его " +
-                        "на google.com/device в любом браузере — WebView не нужен, " +
-                        "Google такой вход не блокирует. Токен продлевается сам. " +
-                        "Нужен доступ приложения к Google: если VPN per-app — добавь YamSync в него.",
+                    "Введите код на странице Google с телефона или компьютера. Оставьте этот экран открытым до подтверждения.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -479,54 +445,50 @@ private fun YtmAccountBlock() {
                     enabled = !deviceBusy,
                     modifier = Modifier.pointerHoverIcon(PointerIcon.Hand),
                 ) {
-                    Text("Войти через браузер (может не сработать)")
+                    Text("Войти через браузер")
                 }
-                Text(
-                    "Способ 2 — вручную, с ТЕЛЕФОНА: поставь Kiwi Browser (в нём есть " +
-                        "инструменты разработчика) → открой music.youtube.com, войди в " +
-                        "Google-аккаунт → ⋮ → «Инструменты разработчика» → «Сеть/Network» → " +
-                        "обнови страницу → тапни любой запрос к music.youtube.com → " +
-                        "заголовок «Cookie» → долгий тап по значению → Copy. Вставь сюда. " +
-                        "Подойдёт и просто значение SAPISID (начинается с «SAPISID=»). " +
-                        "С компьютера: F12 → Network → Cookie, как раньше.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                OutlinedTextField(
-                    value = cookie,
-                    onValueChange = { cookie = it; error = null },
-                    label = { Text("Cookie music.youtube.com (или SAPISID=…)") },
-                    singleLine = true,
-                    enabled = !deviceBusy,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Button(
-                    onClick = {
-                        val trimmed = cookie.trim()
-                        // Принимаем и целиком заголовок Cookie, и одно значение SAPISID
-                        val normalized = when {
-                            trimmed.startsWith("SAPISID=", ignoreCase = true) -> {
-                                val v = trimmed.substringAfter('=')
-                                "__Secure-3PAPISID=$v; SAPISID=$v"
+                TextButton(onClick = {
+                    manual = !manual
+                    if (!manual) cookie = ""
+                }) { Text(if (manual) "Скрыть ручной вход" else "Ручной вход") }
+                if (manual) {
+                    OutlinedTextField(
+                        value = cookie,
+                        onValueChange = { cookie = it; error = null },
+                        label = { Text("Cookie music.youtube.com (или SAPISID=…)") },
+                        singleLine = true,
+                        visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                        enabled = !deviceBusy,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Button(
+                        onClick = {
+                            val trimmed = cookie.trim()
+                            // Принимаем и целиком заголовок Cookie, и одно значение SAPISID
+                            val normalized = when {
+                                trimmed.startsWith("SAPISID=", ignoreCase = true) -> {
+                                    val v = trimmed.substringAfter('=')
+                                    "__Secure-3PAPISID=$v; SAPISID=$v"
+                                }
+                                trimmed.startsWith("__Secure-3PAPISID=", ignoreCase = true) -> {
+                                    val v = trimmed.substringAfter('=')
+                                    "$trimmed; SAPISID=$v"
+                                }
+                                else -> trimmed
                             }
-                            trimmed.startsWith("__Secure-3PAPISID=", ignoreCase = true) -> {
-                                val v = trimmed.substringAfter('=')
-                                "$trimmed; SAPISID=$v"
+                            if (!normalized.contains("SAPISID=") && !normalized.contains("__Secure-3PAPISID=")) {
+                                error = "В строке нет cookie SAPISID — скопируй заголовок Cookie целиком"
+                            } else {
+                                saveAppConfig(AppConfigKeys.YTM_COOKIE, normalized)
+                                cookie = ""
+                                authorized = YtmCatalog.isAuthorized
                             }
-                            else -> trimmed
-                        }
-                        if (!normalized.contains("SAPISID=") && !normalized.contains("__Secure-3PAPISID=")) {
-                            error = "В строке нет cookie SAPISID — скопируй заголовок Cookie целиком"
-                        } else {
-                            saveAppConfig(AppConfigKeys.YTM_COOKIE, normalized)
-                            cookie = ""
-                            authorized = YtmCatalog.isAuthorized
-                        }
-                    },
-                    enabled = cookie.isNotBlank() && !deviceBusy,
-                    modifier = Modifier.pointerHoverIcon(PointerIcon.Hand),
-                ) {
-                    Text("Войти по cookie")
+                        },
+                        enabled = cookie.isNotBlank() && !deviceBusy,
+                        modifier = Modifier.pointerHoverIcon(PointerIcon.Hand),
+                    ) {
+                        Text("Войти по cookie")
+                    }
                 }
             }
         }

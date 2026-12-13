@@ -98,45 +98,46 @@ object DeezerClient {
      * сетевой ошибке — пустой список (вкладка просто покажет «пусто»).
      */
     suspend fun searchTracks(query: String, limit: Int = 50): List<DeezerTrack> {
-        if (query.isBlank()) return emptyList()
         return try {
-            val response = client.get("https://api.deezer.com/search") {
-                parameter("q", query)
-                parameter("limit", limit)
-                header("Accept-Language", "ru-RU,ru;q=0.9,en;q=0.8")
-            }
-            if (response.status.value !in 200..299) {
-                CoreLogger.d("DeezerClient", "Поиск Deezer: HTTP ${response.status.value}")
-                return emptyList()
-            }
-            val root = json.parseToJsonElement(response.bodyAsText()).jsonObject
-            val data = root["data"]?.jsonArray ?: return emptyList()
-            data.mapNotNull { el ->
-                val obj = runCatching { el.jsonObject }.getOrNull() ?: return@mapNotNull null
-                val id = obj["id"]?.jsonPrimitive?.longOrNull ?: return@mapNotNull null
-                val title = obj["title"]?.jsonPrimitive?.content?.trim().orEmpty()
-                if (title.isBlank()) return@mapNotNull null
-                val artist = obj["artist"]?.jsonObject?.get("name")?.jsonPrimitive?.content?.trim().orEmpty()
-                val albumObj = obj["album"]?.jsonObject
-                DeezerTrack(
-                    id = id,
-                    title = title,
-                    durationSec = obj["duration"]?.jsonPrimitive?.longOrNull ?: 0L,
-                    artistName = artist,
-                    albumTitle = albumObj?.get("title")?.jsonPrimitive?.content?.trim()?.takeIf { it.isNotBlank() },
-                    coverUrl = albumObj?.get("cover_medium")?.jsonPrimitive?.content
-                        ?: albumObj?.get("cover")?.jsonPrimitive?.content,
-                    explicitLyrics = obj["explicit_lyrics"]?.jsonPrimitive?.let {
-                        it.content.equals("true", ignoreCase = true)
-                    } ?: false,
-                )
-            }.distinctBy { it.id }
+            searchTracksChecked(query, limit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             CoreLogger.d("DeezerClient", "Поиск Deezer не удался: ${e.message}")
             emptyList()
         }
+    }
+
+    suspend fun searchTracksChecked(query: String, limit: Int): List<DeezerTrack> {
+        if (query.isBlank()) return emptyList()
+        val response = client.get("https://api.deezer.com/search") {
+            parameter("q", query)
+            parameter("limit", limit)
+            header("Accept-Language", "ru-RU,ru;q=0.9,en;q=0.8")
+        }
+        check(response.status.value in 200..299) { "Deezer HTTP ${response.status.value}" }
+        val root = json.parseToJsonElement(response.bodyAsText()).jsonObject
+        val data = root["data"]?.jsonArray ?: error("Deezer не вернул каталог")
+        return data.mapNotNull { el ->
+            val obj = runCatching { el.jsonObject }.getOrNull() ?: return@mapNotNull null
+            val id = obj["id"]?.jsonPrimitive?.longOrNull ?: return@mapNotNull null
+            val title = obj["title"]?.jsonPrimitive?.content?.trim().orEmpty()
+            if (title.isBlank()) return@mapNotNull null
+            val artist = obj["artist"]?.jsonObject?.get("name")?.jsonPrimitive?.content?.trim().orEmpty()
+            val albumObj = obj["album"]?.jsonObject
+            DeezerTrack(
+                id = id,
+                title = title,
+                durationSec = obj["duration"]?.jsonPrimitive?.longOrNull ?: 0L,
+                artistName = artist,
+                albumTitle = albumObj?.get("title")?.jsonPrimitive?.content?.trim()?.takeIf { it.isNotBlank() },
+                coverUrl = albumObj?.get("cover_medium")?.jsonPrimitive?.content
+                    ?: albumObj?.get("cover")?.jsonPrimitive?.content,
+                explicitLyrics = obj["explicit_lyrics"]?.jsonPrimitive?.let {
+                    it.content.equals("true", ignoreCase = true)
+                } ?: false,
+            )
+        }.distinctBy { it.id }
     }
 
     /** Поиск исполнителей Deezer (/search/artist). */

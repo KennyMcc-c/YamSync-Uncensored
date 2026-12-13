@@ -1,5 +1,6 @@
 package io.github.audiz
 
+import io.github.audiz.fckcensor.YtmCatalog
 import kotlin.concurrent.Volatile
 import androidx.compose.runtime.*
 import androidx.lifecycle.ViewModel
@@ -63,6 +64,9 @@ import io.github.audiz.tracklist.TrackListCoordinator
 import io.github.audiz.tracklist.TrackListNavigation
 import io.github.audiz.tracklist.TrackListScrollRequest
 import io.github.audiz.util.AppLogger
+import io.github.audiz.search.SearchSource
+import io.github.audiz.search.SearchTarget
+import io.github.audiz.search.SearchFilter
 import io.github.audiz.search.SearchSuggestion
 import io.github.audiz.search.SearchSuggestionType
 import io.github.audiz.search.buildSearchSuggestions
@@ -96,31 +100,6 @@ enum class TrackPlaySource {
     PLAY,
     NEXT,
     PREV
-}
-
-/**
- * После скачивания имя файла сохраняет название раздачи, даже если аудиотеги
- * внутри файла содержат другое название или другого исполнителя. Поэтому для
- * локального запуска учитываем не только теги, но и фактический путь.
- */
-internal fun downloadedTorrentTrackMatches(
-    candidate: FullTrackInfo,
-    wantedTitle: String,
-    wantedArtist: String,
-): Boolean {
-    val title = wantedTitle.trim()
-    if (title.isEmpty()) return false
-    val path = (candidate.realId ?: candidate.id.removePrefix("local:")).replace('\\', '/')
-    val fileName = path.substringAfterLast('/').substringBeforeLast('.')
-    val titleMatches = candidate.title.trim().equals(title, ignoreCase = true) ||
-        fileName.contains(title, ignoreCase = true)
-    if (!titleMatches) return false
-
-    val artist = wantedArtist.trim()
-    if (artist.isEmpty()) return true
-    return candidate.artists.any { it.name.trim().equals(artist, ignoreCase = true) } ||
-        candidate.artists.joinToString(", ") { it.name.trim() }.equals(artist, ignoreCase = true) ||
-        path.split('/').any { it.equals(artist, ignoreCase = true) }
 }
 
 internal fun shouldDisplayWaveQueue(
@@ -489,10 +468,10 @@ class SearchViewModel(private val repository: MusicRepository = MusicRepository(
         val artist = playerArtistName
         launchSafe {
             val saved = withContext(DispatcherIO) {
-                downloadManager.isTrackDownloaded(artist, title)
+                downloadManager.isTrackDownloaded(artist, title, id, track.version)
             }
             if (playerTrackId != id || isCurrentTrackSavingToDisk) return@launchSafe
-            if (saved) onManage(track) else downloadManager.downloadTrack(id, title, artist)
+            if (saved) onManage(track) else downloadTrack(track)
         }
     }
 
@@ -509,7 +488,7 @@ class SearchViewModel(private val repository: MusicRepository = MusicRepository(
         // Если файл уже скачан или играет с диска — передаем его путь.
         // Иначе трек НЕ скачиваем на диск, передаем пустую строку (отправляется текстовая ссылка).
         val existingFilePath = currentPlayingFilePath?.takeIf { localFileExists(it) }
-            ?: downloadManager.getDownloadedTrackPath(artist, title)
+            ?: downloadManager.getDownloadedTrackPath(artist, title, trackId, playbackManager.findTrackInfo(trackId)?.version)
 
         try {
             shareTrackFile(
@@ -538,11 +517,6 @@ class SearchViewModel(private val repository: MusicRepository = MusicRepository(
             if (id != null && DeezerClient.isDeezerTrackId(id)) return DeezerLikesStore.isTrackLiked(id)
             if (id != null && io.github.audiz.fckcensor.YtmCatalog.isYtmTrackId(id)) {
                 return YtmLikesStore.isTrackLiked(id)
-            }
-            // Торрент-трек (играет сейчас или лайкнут из раздачи): лайк живёт
-            // в «Торрент»-вкладке — «переписка торрент», как просил Яков.
-            if (id != null && io.github.audiz.fckcensor.TorrentRegistry.has(id)) {
-                return TorrentLikesStore.isTrackLiked(id)
             }
             return playlistManager.isTrackLiked(id)
         }
@@ -616,33 +590,6 @@ class SearchViewModel(private val repository: MusicRepository = MusicRepository(
             playbackManager.systemMediaControls.updateLikedState(YtmLikesStore.isTrackLiked(trackId))
             return
         }
-        // Торрент-трек: сердечко = лайк во вкладке «Торрент». Magnet берём
-        // из реестра — после лайка трек можно будет доиграть из «Торрент»-вкладки.
-        if (io.github.audiz.fckcensor.TorrentRegistry.has(trackId)) {
-            val entry = io.github.audiz.fckcensor.TorrentRegistry.get(trackId) ?: return
-            val wave = currentWaveTrack
-            val info = playbackManager.findTrackInfo(trackId)
-            TorrentLikesStore.toggleTrack(
-                TorrentLikesStore.TrTrack(
-                    trackId = trackId,
-                    title = wave?.title?.takeIf { it.isNotBlank() }
-                        ?: info?.title?.takeIf { it.isNotBlank() }
-                        ?: playerTrackTitle,
-                    artist = wave?.artists?.takeIf { it.isNotEmpty() }?.joinToString(", ") { it.name }
-                        ?: info?.artists?.takeIf { it.isNotEmpty() }?.joinToString(", ") { it.name }
-                        ?: playerArtistName,
-                    magnet = entry.magnet,
-                    durationMs = wave?.durationMs?.takeIf { it > 0L }
-                        ?: info?.durationMs?.takeIf { it > 0L }
-                        ?: playerDurationMs,
-                    coverUrl = wave?.coverUri?.takeIf { it.isNotBlank() }
-                        ?: info?.coverUri?.takeIf { it.isNotBlank() }
-                        ?: playerCoverUri,
-                )
-            )
-            playbackManager.systemMediaControls.updateLikedState(TorrentLikesStore.isTrackLiked(trackId))
-            return
-        }
         val albumId = playerAlbumId ?: currentWaveTrack?.albums?.firstOrNull()?.id
         playlistManager.toggleLike(trackId, albumId)
         val isLikedNow = playlistManager.isTrackLiked(trackId)
@@ -689,7 +636,7 @@ class SearchViewModel(private val repository: MusicRepository = MusicRepository(
                     .filter { it.isNotBlank() }
                     .distinct()
                     .firstNotNullOfOrNull { artist ->
-                        localTrackResolver.getDownloadedTrackPath(artist, track.title)
+                        localTrackResolver.getDownloadedTrackPath(artist, track.title, track.version, track.id)
                     }
         }
         val localTrackPaths = setOfNotNull(track.id, track.realId?.takeIf { it.isNotBlank() }, filePath)
@@ -810,9 +757,7 @@ class SearchViewModel(private val repository: MusicRepository = MusicRepository(
     // ---- FckCensor: управление расцензурированием ----
 
     var fckCensorControl by mutableStateOf(
-        loadAppConfig(AppConfigKeys.FCK_CENSOR_CONTROL)?.let { saved ->
-            FckCensorControl.entries.firstOrNull { it.name == saved }
-        } ?: FckCensorControl.AGGRESSIVE
+        FckCensorControl.fromSaved(loadAppConfig(AppConfigKeys.FCK_CENSOR_CONTROL))
     )
         private set
 
@@ -823,7 +768,7 @@ class SearchViewModel(private val repository: MusicRepository = MusicRepository(
     var fckProbeInProgress by mutableStateOf(false)
         private set
 
-    /** Последние успешные замены (экран настроек «Расцензурирование»). */
+    /** Последние успешные замены (экран настроек «Версии треков»). */
     val fckRecentReplacements = mutableStateListOf<String>()
 
     init {
@@ -839,9 +784,13 @@ class SearchViewModel(private val repository: MusicRepository = MusicRepository(
     fun saveFckCensorControl(control: FckCensorControl) {
         fckCensorControl = control
         FckCensorSettings.applyControl(control)
-        YtmFallback.clearCaches()
-        viewModelScope.launch {
-            withContext(DispatcherIO) { saveAppConfig(AppConfigKeys.FCK_CENSOR_CONTROL, control.name) }
+        YtmFallback.clearResolvedAudio()
+        viewModelScope.launch(DispatcherIO) {
+            saveAppConfig(AppConfigKeys.FCK_CENSOR_CONTROL, control.name)
+            if (control.liberty) io.github.audiz.fckcensor.YmLibertyStore.ensureLoaded()
+            if (control.fck && io.github.audiz.fckcensor.FckCensorStore.snapshot.isEmpty) {
+                io.github.audiz.fckcensor.FckCensorStore.refreshNow()
+            }
         }
     }
 
@@ -1337,6 +1286,8 @@ class SearchViewModel(private val repository: MusicRepository = MusicRepository(
             durationMs = playerDurationMs,
             volume = playerVolume,
             bitrate = playerBitrate,
+            bitrateEstimated = playbackManager.bitrateEstimated,
+            playbackSource = playbackManager.playbackSource,
             isShuffle = isShuffleEnabled,
             isNextLoading = isNextTrackLoading,
             isPrevLoading = isPrevTrackLoading,
@@ -1413,7 +1364,7 @@ class SearchViewModel(private val repository: MusicRepository = MusicRepository(
                         PlayerLibraryState(
                             trackId = track.id,
                             savedToDisk = !track.isLocal && downloadManager.isTrackDownloaded(
-                                track.artists.joinToString { it.name }, track.title
+                            track.artists.joinToString { it.name }, track.title, track.id, track.version
                             ),
                             playlistCount = getTrackPlaylistsCount(track),
                         )
@@ -1784,6 +1735,7 @@ class SearchViewModel(private val repository: MusicRepository = MusicRepository(
     }
 
     fun getSearchSuggestions(query: String): Flow<List<SearchSuggestion>> = flow {
+        if (!searchTarget.supportsSuggestions) return@flow
         val text = query.trim()
         if (text.isEmpty() || DeepLinkHandler.extractTrackId(text) != null) return@flow
 
@@ -1872,31 +1824,23 @@ class SearchViewModel(private val repository: MusicRepository = MusicRepository(
         if (query.isBlank() || query == activeSearchQuery) return
 
         cancelSearch()
-        typedSearchJob?.cancel()
-        val linkTrackId = DeepLinkHandler.extractTrackId(query)
+        val linkTrackId = searchTarget.trackLink(query)
         if (linkTrackId != null) {
             playTrackByExternalId(linkTrackId)
             return
         }
 
-        // Движок/тип выбран заранее (селектор и вкладки доступны до поиска):
-        // запрос идёт сразу в выбранную вкладку (например Deezer), а саму
-        // вкладку НЕ сбрасываем — сброс в «all» прятал результаты за
-        // домашним экраном и ломал повторные поиски.
-        if (searchTab != "all") {
-            searchResult = null
-            errorMessage = null
-            typedSearchResults = null
-            startTypedSearch(searchTab, query)
-            return
-        }
-        typedSearchResults = null
-
         searchResult = null
         errorMessage = null
         activeSearchQuery = query
+        val target = searchTarget
         searchJob = launchSafe {
             try {
+                if (target.tab != "all") {
+                    val items = searchCatalog(target, query)
+                    if (isActive) searchResult = YandexMusicResponse(result = SearchResult(text = query, results = items))
+                    return@launchSafe
+                }
                 val localResults = withContext(DispatcherIO) {
                     findMatchingLocalTracks(query).map { TypedResult("track", track = it.toTrackInfo()) }
                 }
@@ -1965,9 +1909,7 @@ class SearchViewModel(private val repository: MusicRepository = MusicRepository(
 
     fun clearSearch() {
         cancelSearch()
-        typedSearchJob?.cancel()
-        searchTab = "all"
-        typedSearchResults = null
+        searchTarget = searchTarget.clearQuery()
         searchQuery = ""
         searchResult = null
         errorMessage = null
@@ -1991,26 +1933,23 @@ class SearchViewModel(private val repository: MusicRepository = MusicRepository(
         }
     }
 
-    /** Вкладка экрана «Мне нравится»: 0 — Треки, 1 — Артисты, 2 — Альбомы, 3 — Explicit, 4 — Торрент. */
     var likesTab by mutableStateOf(0)
         private set
 
     fun onLikesTabChange(tab: Int) {
-        likesTab = tab
-        when (tab) {
+        likesTab = tab.coerceIn(0, 2)
+        when (likesTab) {
             0 -> registerDeezerContexts(catalogLikedFullTracks)
             1, 2 -> loadFavoritesTabs()
-            3 -> loadExplicitAlbums()
-            // 4 (Торрент) — данные локальные, грузить нечего
         }
     }
-
-    // ---- Торрент: «Воспроизвести/скачать с торрента» + вкладка «Торрент» ----
 
     /** Экран поиска по торрентам (поверх текущего). */
     var torrentScreenOpen by mutableStateOf(false)
         private set
+    private var torrentJob: Job? = null
     var torrentQuery by mutableStateOf("")
+        private set
     var torrentResults = mutableStateListOf<io.github.audiz.fckcensor.TorrentSearch.Result>()
         private set
     var torrentSearching by mutableStateOf(false)
@@ -2026,43 +1965,82 @@ class SearchViewModel(private val repository: MusicRepository = MusicRepository(
     var torrentFallbackQuery by mutableStateOf<String?>(null)
         private set
 
+    var directRuTracker by mutableStateOf(false)
+        private set
+    var trackerQuality by mutableStateOf("all")
+        private set
+
+    var trackerLoginRequired by mutableStateOf(false)
+        private set
+
+    fun retryTrackerSearch() {
+        trackerLoginRequired = false
+        if (directRuTracker && torrentScreenOpen) searchTorrents(torrentQuery)
+    }
+
+    fun selectTracker(direct: Boolean, quality: String) {
+        trackerLoginRequired = direct && io.github.audiz.torrent.Trackers.direct?.hasSession() == false
+        directRuTracker = direct
+        trackerQuality = quality
+        editTorrentQuery(torrentQuery)
+        if (torrentQuery.isNotBlank()) searchTorrents(torrentQuery)
+    }
+
     fun openTorrentSearch(prefill: String = "") {
         torrentScreenOpen = true
-        if (prefill.startsWith("magnet:", ignoreCase = true)) {
-            torrentQuery = prefill
-            torrentError = null
-        } else if (prefill.isNotBlank() && prefill != torrentQuery) {
-            searchTorrents(prefill)
-        }
+        if (directRuTracker) trackerLoginRequired = io.github.audiz.torrent.Trackers.direct?.hasSession() == false
+        // Let the user choose the tracker before sending a prefilled query.
+        if (prefill.isNotBlank() && prefill != torrentQuery) editTorrentQuery(prefill)
     }
 
     fun closeTorrentSearch() {
+        torrentJob?.cancel()
+        torrentSearching = false
         torrentScreenOpen = false
+    }
+
+    fun editTorrentQuery(value: String) {
+        torrentJob?.cancel()
+        torrentSearching = false
+        torrentQuery = value
+        torrentResults.clear()
+        torrentError = null
+        torrentEngineReport = ""
+        torrentFallbackQuery = null
     }
 
     fun searchTorrents(query: String) {
         val q = query.trim()
-        if (q.startsWith("magnet:", ignoreCase = true)) {
-            torrentQuery = q
-            torrentError = null
+        editTorrentQuery(q)
+        if (q.isBlank() || q.startsWith("magnet:", ignoreCase = true)) return
+        if (directRuTracker && io.github.audiz.torrent.Trackers.direct?.hasSession() == false) {
+            trackerLoginRequired = true
             return
         }
-        if (q.isBlank() || torrentSearching) return
-        torrentQuery = q
+        trackerLoginRequired = false
         torrentSearching = true
-        torrentError = null
-        launchSafe {
-            val found = withContext(DispatcherIO) {
-                io.github.audiz.fckcensor.TorrentSearch.search(q, limit = 25)
-            }
-            torrentResults.clear()
-            torrentResults.addAll(found)
-            torrentSearching = false
-            torrentEngineReport = io.github.audiz.fckcensor.TorrentSearch.lastEngineReport
-            torrentFallbackQuery = io.github.audiz.fckcensor.TorrentSearch.lastFallbackQuery
-            if (found.isEmpty()) {
-                torrentError = "Ничего не найдено. Статус движков: $torrentEngineReport. " +
-                    "Попробуй более короткий запрос или открой раздачу по magnet-ссылке."
+        torrentJob = launchSafe {
+            try {
+                val direct = io.github.audiz.torrent.Trackers.direct?.takeIf { directRuTracker }
+                val found = if (direct != null) direct.search(q, trackerQuality) else withContext(DispatcherIO) {
+                    io.github.audiz.fckcensor.TorrentSearch.search(q, limit = 25,
+                        includeRuTracker = io.github.audiz.torrent.Trackers.direct == null)
+                }
+                if (!isActive) return@launchSafe
+                torrentResults.addAll(found)
+                if (direct == null) {
+                    torrentEngineReport = io.github.audiz.fckcensor.TorrentSearch.lastEngineReport
+                    torrentFallbackQuery = io.github.audiz.fckcensor.TorrentSearch.lastFallbackQuery
+                }
+                if (found.isEmpty()) torrentError = "Ничего не найдено. Сократите запрос или вставьте magnet-ссылку."
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: io.github.audiz.torrent.TrackerLoginRequired) {
+                if (isActive) trackerLoginRequired = true
+            } catch (e: Exception) {
+                if (isActive) torrentError = e.message ?: "Не удалось выполнить поиск"
+            } finally {
+                if (isActive) torrentSearching = false
             }
         }
     }
@@ -2076,68 +2054,40 @@ class SearchViewModel(private val repository: MusicRepository = MusicRepository(
         return currentScreenTitle.removePrefix("Треки:").trim()
     }
 
-    /** Скачать трек с торрента в музыкальную библиотеку. */
-    fun downloadTrackFromTorrent(track: FullTrackInfo) {
-        val artist = track.artists.joinToString(", ") { it.name }
-        launchSafe {
-            errorMessage = null
-            infoMessage = "Ищу «${track.title}» на торрентах…"
-            val results = withContext(DispatcherIO) {
-                io.github.audiz.fckcensor.TorrentSearch.search(
-                    listOf(artist, track.title).joinToString(" "), limit = 10,
-                )
-            }
-            val best = io.github.audiz.fckcensor.TorrentSearch.pickBest(results)
-            if (best == null) {
-                infoMessage = null
-                errorMessage = "Раздачу для «${track.title}» не нашёл. Открой расширенный поиск и попробуй более короткий запрос."
-                openTorrentSearch(listOf(artist, track.title).joinToString(" "))
-                return@launchSafe
-            }
-            infoMessage = "Скачиваю с торрента: ${best.title}…"
-            val ok = withContext(DispatcherIO) {
-                torrentDownloadToLibrary(best.magnet, track.title, artist, musicStoragePath)
-            }
-            infoMessage = null
-            if (ok) {
-                // Автоматически ставим в «Торрент»-лайки со смыслом «переписка торрент»
-                TorrentLikesStore.toggleTrack(
-                    TorrentLikesStore.TrTrack(
-                        trackId = track.id,
-                        title = track.title,
-                        artist = artist,
-                        magnet = best.magnet,
-                    )
-                )
-                infoMessage = "Скачано с торрента и добавлено в «Торрент»: ${track.title}"
-            } else {
-                errorMessage = "Не удалось скачать «${track.title}» с торрента (мало пиров?)"
-            }
+    internal val versionSearch = io.github.audiz.search.VersionSearch(repository) { selectedQuality }
+
+    internal val torrentPicker by lazy {
+        io.github.audiz.torrent.TorrentPicker(viewModelScope, { musicStoragePath },
+            onLoginRequired = { trackerLoginRequired = true }) { _, _, _, _ ->
+            downloadManager.incrementDownloadVersion()
         }
     }
 
-    /** Скачать выбранную раздачу из экрана поиска торрентов в библиотеку. */
-    fun downloadTorrentResult(result: io.github.audiz.fckcensor.TorrentSearch.Result) {
-        launchSafe {
-            infoMessage = "Скачиваю: ${result.title}…"
-            val ok = withContext(DispatcherIO) {
-                torrentDownloadToLibrary(result.magnet, result.title, "", musicStoragePath)
-            }
-            infoMessage = null
-            if (ok) {
-                TorrentLikesStore.toggleTrack(
-                    TorrentLikesStore.TrTrack(
-                        trackId = "torrent:${result.infoHash}:-1",
-                        title = result.title,
-                        artist = "",
-                        magnet = result.magnet,
-                    )
-                )
-                infoMessage = "Скачано и добавлено в «Торрент»: ${result.title}"
-            } else {
-                errorMessage = "Не удалось скачать (мало пиров?)"
-            }
+    fun searchTorrentForTrack(track: FullTrackInfo) {
+        openTorrentSearch((track.artists.joinToString(", ") { it.name } + " " + track.title).trim())
+    }
+
+    fun downloadTorrentResult(result: io.github.audiz.fckcensor.TorrentSearch.Result, song: String = "") {
+        val topic = result.topicId
+        if (topic != null) {
+            val tracker = io.github.audiz.torrent.Trackers.direct ?: return
+            torrentPicker.open("", result.title, song) { tracker.prepare(topic) }
+        } else chooseTorrentFiles(result.magnet, result.title, song)
+    }
+
+    private fun chooseTorrentFiles(magnet: String, title: String, song: String = "") {
+        torrentError = null
+        if (io.github.audiz.torrent.torrentHash(magnet) == null) {
+            torrentError = "Нужна magnet-ссылка с BTIH из 40 символов"
+            return
         }
+        if (getPlatform().name.startsWith("iOS")) {
+            launchSafe {
+                if (torrentDownloadToLibrary(magnet, title, "", musicStoragePath, null)) {
+                    downloadManager.incrementDownloadVersion()
+                } else torrentError = "Не удалось скачать раздачу"
+            }
+        } else torrentPicker.open(magnet, title, song)
     }
 
     fun deleteTorrentResult(result: io.github.audiz.fckcensor.TorrentSearch.Result) {
@@ -2150,264 +2100,128 @@ class SearchViewModel(private val repository: MusicRepository = MusicRepository(
         }
     }
 
-    /** Скачать magnet-ссылку напрямую, без нестабильного потокового DataSource. */
-    fun downloadMagnet(magnet: String) {
-        val match = Regex("btih:([0-9a-fA-F]{40})").find(magnet) ?: run {
-            torrentError = "В magnet-ссылке не найден infohash (urn:btih:…)"
-            return
-        }
-        val hash = match.groupValues[1].lowercase()
-        val title = Regex("(^|&)dn=([^&]+)").find(magnet)?.groupValues?.get(2)
-            ?.replace('+', ' ')?.takeIf { it.isNotBlank() } ?: "Торрент $hash"
-        launchSafe {
-            torrentError = null
-            infoMessage = "Скачиваю magnet-раздачу. Процент выбранного файла показан на экране…"
-            val ok = withContext(DispatcherIO) {
-                torrentDownloadToLibrary(magnet, title, "", musicStoragePath)
+    fun downloadMagnet(magnet: String) = chooseTorrentFiles(magnet, "Файлы раздачи")
+
+    internal var searchTarget by mutableStateOf(SearchTarget())
+        private set
+
+    internal fun selectSearchSource(source: SearchSource) {
+        if (source != searchTarget.source) changeSearchTarget(SearchTarget(source))
+    }
+
+    internal fun selectSearchFilter(filter: SearchFilter) {
+        if (filter in searchTarget.filters) changeSearchTarget(searchTarget.copy(filter = filter))
+    }
+
+    private fun changeSearchTarget(target: SearchTarget) {
+        if (target == searchTarget) return
+        // Cancel before reusing the query. A previous catalog must never populate the new one.
+        cancelSearch()
+        searchTarget = target
+        searchResult = null
+        if (searchQuery.isNotBlank()) performSearch()
+    }
+
+    private suspend fun searchCatalog(target: SearchTarget, query: String): List<TypedResult> {
+        if (target.source == SearchSource.YOUTUBE_VIDEO) {
+            val engine = io.github.audiz.fckcensor.YoutubeEngines.installed
+            suspend fun builtIn() = withContext(DispatcherIO) {
+                io.github.audiz.fckcensor.YtmCatalog.searchTracks(query, officialOnly = false)
             }
-            infoMessage = null
-            if (ok) {
-                TorrentLikesStore.toggleTrack(
-                    TorrentLikesStore.TrTrack(
-                        trackId = "torrent:$hash:-1",
-                        title = title,
-                        artist = "",
-                        magnet = magnet,
+            val rows = if (engine == null) builtIn() else {
+                io.github.audiz.fckcensor.YoutubeRecovery.attempt("Поиск", { engine.search(query) }) { builtIn() }
+            }
+            val tracks = rows.map { it.toFullTrackInfo() }
+            registerDeezerContexts(tracks)
+            return tracks.map { TypedResult("track", track = it.toTrackInfo()) }
+        }
+        if (target.source == SearchSource.YOUTUBE_MUSIC) {
+            suspend fun <T> section(type: SearchFilter, load: suspend () -> List<T>): List<T> {
+                if (!target.includes(type)) return emptyList()
+                return try {
+                    withTimeoutOrNull(12_000) { load() }.orEmpty()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (target.filter != SearchFilter.ALL) throw e
+                    emptyList()
+                }
+            }
+            val (ytmArtists, ytmAlbums, ytmTracks) = coroutineScope {
+                val artists = async(DispatcherIO) { section(SearchFilter.ARTIST) { YtmCatalog.searchArtists(query) } }
+                val albums = async(DispatcherIO) { section(SearchFilter.ALBUM) { YtmCatalog.searchAlbums(query) } }
+                val tracks = async(DispatcherIO) { section(SearchFilter.TRACK) { YtmCatalog.searchTracks(query) } }
+                Triple(artists.await(), albums.await(), tracks.await())
+            }
+            val fullTracks = ytmTracks.map { it.toFullTrackInfo() }
+            registerDeezerContexts(fullTracks)
+            return ytmArtists.map { ya ->
+                TypedResult(
+                    type = "artist",
+                    artist = ArtistInfo(
+                        id = "${io.github.audiz.fckcensor.YtmCatalog.TRACK_ID_PREFIX}${ya.browseId}",
+                        name = ya.name,
+                        coverUri = ya.pictureUrl,
                     ),
                 )
-                infoMessage = "Magnet-раздача скачана и добавлена в «Торрент»"
-            } else {
-                torrentError = "Не удалось скачать magnet-раздачу. Проверь число пиров и статус выше."
-            }
+            } + ytmAlbums.map { yal ->
+                TypedResult(
+                    type = "album",
+                    album = AlbumInfo(
+                        id = io.github.audiz.YtmLikesStore.registerMarker(yal.browseId),
+                        title = yal.title,
+                        trackCount = 0,
+                        coverUri = yal.coverUrl,
+                    ),
+                )
+            } + fullTracks.map { TypedResult("track", track = it.toTrackInfo()) }
         }
-    }
-
-    /**
-     * Лайкнутый торрент больше не запускает нестабильный поток. Если файл уже
-     * находится в библиотеке, играем его локальный local:-вариант.
-     */
-    fun playTorrentLikedTrack(track: TorrentLikesStore.TrTrack) {
-        launchSafe {
-            val local = withContext(DispatcherIO) {
-                scanDownloadedTracks(musicStoragePath).firstOrNull { candidate ->
-                    downloadedTorrentTrackMatches(candidate, track.title, track.artist)
+        if (target.source == SearchSource.DEEZER) {
+            val deezerArtists = withContext(DispatcherIO) {
+                runCatching { io.github.audiz.fckcensor.DeezerClient.searchArtists(query) }
+                    .onFailure { if (it is CancellationException) throw it }
+                    .getOrDefault(emptyList())
+            }
+            val deezerTracks = withContext(DispatcherIO) {
+                runCatching { io.github.audiz.fckcensor.DeezerClient.searchTracks(query) }
+                    .onFailure { if (it is CancellationException) throw it }
+                    .getOrDefault(emptyList())
+            }
+            deezerTracks.forEach { dz ->
+                // Регистрируем контекст сразу, чтобы резолв работал
+                // даже если плеер не найдёт трек в списках поиска.
+                runCatching {
+                    io.github.audiz.fckcensor.YtmFallback.registerTrack(
+                        "dz:${dz.id}",
+                        FullTrackInfo(
+                            id = "dz:${dz.id}",
+                            title = dz.title,
+                            durationMs = dz.durationSec * 1000,
+                            artists = listOf(FullArtistInfo(id = 0, name = dz.artistName)),
+                            coverUri = dz.coverUrl,
+                        ),
+                    )
                 }
             }
-            if (local != null) {
-                playTrack(local.id, local.title, local.artists.joinToString(", ") { it.name })
-            } else {
-                infoMessage = "Потоковый торрент отключён. Скачай раздачу заново — после этого она откроется как локальный файл."
+            return deezerArtists.map { da ->
+                TypedResult(
+                    type = "artist",
+                    artist = ArtistInfo(id = "dz:${da.id}", name = da.name, coverUri = da.pictureUrl),
+                )
+            } + deezerTracks.map { dz ->
+                TypedResult(
+                    type = "track",
+                    track = TrackInfo(
+                        id = "dz:${dz.id}",
+                        title = dz.title,
+                        durationMs = dz.durationSec * 1000,
+                        artists = listOf(TrackArtistInfo(id = 0, name = dz.artistName)),
+                        coverUri = dz.coverUrl,
+                    ),
+                )
             }
         }
-    }
-
-    // ---- Расцензуренные (explicit) альбомы по френдли-тегу ----
-    /** Альбомы explicit-тега: поиск по «без цензуры»/«explicit» + альбомы с меткой E. */
-    val explicitAlbums = mutableStateListOf<ArtistAlbumBrief>()
-    var explicitAlbumsLoading by mutableStateOf(false)
-        private set
-    private var explicitAlbumsLoaded = false
-
-    fun loadExplicitAlbums(force: Boolean = false) {
-        if (explicitAlbumsLoading) return
-        if (!force && explicitAlbumsLoaded) return
-        explicitAlbumsLoading = true
-        viewModelScope.launch {
-            try {
-                val found = LinkedHashMap<Long, ArtistAlbumBrief>()
-                // Френдли-тег «без цензуры»: альбомы, чьи названия помечены как расцензуренные
-                for (query in listOf("без цензуры", "explicit", "нецензурная версия")) {
-                    val results = withContext(DispatcherIO) {
-                        repository.searchFull(query, "album")
-                    }
-                    for (r in results) {
-                        val album = r.album ?: continue
-                        if (album.id > 0L && !found.containsKey(album.id)) {
-                            found[album.id] = ArtistAlbumBrief(
-                                id = album.id,
-                                title = album.title,
-                                year = album.year,
-                                trackCount = album.trackCount,
-                            )
-                        }
-                    }
-                }
-                explicitAlbums.clear()
-                explicitAlbums.addAll(found.values.toList())
-                explicitAlbumsLoaded = true
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                AppLogger.e("SearchViewModel", "Не удалось загрузить explicit-альбомы", e)
-            } finally {
-                explicitAlbumsLoading = false
-            }
-        }
-    }
-
-    // ---- Поиск по вкладкам, как в оригинальном приложении Яндекс Музыки ----
-    /** Текущая вкладка поиска: "all" | "track" | "album" | "artist" | "playlist". */
-    var searchTab by mutableStateOf("all")
-        private set
-    /** Результаты полного поиска по активной вкладке (null = показываем сводный mixed). */
-    var typedSearchResults by mutableStateOf<List<TypedResult>?>(null)
-        private set
-    var typedSearchLoading by mutableStateOf(false)
-        private set
-    private var typedSearchJob: Job? = null
-
-    fun onSearchTabChange(tab: String) {
-        if (tab == searchTab) return
-        searchTab = tab
-        typedSearchResults = null
-        val query = searchQuery.trim()
-        if (query.isBlank()) return
-        typedSearchJob?.cancel()
-        if (tab == "all") {
-            // Переключились на Яндекс при введённом запросе — сразу ищем в нём
-            // (раньше после Deezer требовалось повторное нажатие кнопки поиска).
-            performSearch()
-            return
-        }
-        startTypedSearch(tab, query)
-    }
-
-    /**
-     * Типизированный поиск по уже выбранной вкладке: «deezer» — каталог Deezer,
-     * остальные значения — поиск Яндекс Музыки по типу сущности (track/album/...).
-     */
-    private fun startTypedSearch(tab: String, query: String) {
-        typedSearchLoading = true
-        typedSearchJob = launchSafe {
-            try {
-                // Вкладка Deezer («рефризер»): каталог без цензуры, включая
-                // треки, которых нет на Яндекс Музыке. Аудио резолвится
-                // через YtmFallback на YouTube-версии «без цензуры».
-                // Вкладка YouTube Music: каталог без цензуры, треки играют
-                // НАПРЯМУЮ с YouTube Music (без подбора замен) — как dz с Deezer.
-                if (tab == "ytm") {
-                    // Это три независимых запроса: запускаем их одновременно.
-                    // Иначе медленный поиск исполнителей и альбомов откладывал
-                    // треки на десятки секунд и выдача выглядела случайно пустой.
-                    val ytmResults = coroutineScope {
-                        val artists = async(DispatcherIO) {
-                            withTimeoutOrNull(15_000) {
-                                runCatching { io.github.audiz.fckcensor.YtmCatalog.searchArtists(query) }
-                                    .onFailure { if (it is CancellationException) throw it }
-                                    .getOrDefault(emptyList())
-                            }.orEmpty()
-                        }
-                        val albums = async(DispatcherIO) {
-                            withTimeoutOrNull(15_000) {
-                                runCatching { io.github.audiz.fckcensor.YtmCatalog.searchAlbums(query) }
-                                    .onFailure { if (it is CancellationException) throw it }
-                                    .getOrDefault(emptyList())
-                            }.orEmpty()
-                        }
-                        val tracks = async(DispatcherIO) {
-                            withTimeoutOrNull(15_000) {
-                                runCatching { io.github.audiz.fckcensor.YtmCatalog.searchTracks(query) }
-                                    .onFailure { if (it is CancellationException) throw it }
-                                    .getOrDefault(emptyList())
-                            }.orEmpty()
-                        }
-                        Triple(artists.await(), albums.await(), tracks.await())
-                    }
-                    val ytmArtists = ytmResults.first
-                    val ytmAlbums = ytmResults.second
-                    val ytmTracks = ytmResults.third
-                    val fullTracks = ytmTracks.map { it.toFullTrackInfo() }
-                    registerDeezerContexts(fullTracks)
-                    typedSearchResults = ytmArtists.map { ya ->
-                        TypedResult(
-                            type = "artist",
-                            artist = ArtistInfo(
-                                id = "${io.github.audiz.fckcensor.YtmCatalog.TRACK_ID_PREFIX}${ya.browseId}",
-                                name = ya.name,
-                                coverUri = ya.pictureUrl,
-                            ),
-                        )
-                    } + ytmAlbums.map { yal ->
-                        TypedResult(
-                            type = "album",
-                            album = AlbumInfo(
-                                id = io.github.audiz.YtmLikesStore.registerMarker(yal.browseId),
-                                title = yal.title,
-                                trackCount = 0,
-                                coverUri = yal.coverUrl,
-                            ),
-                        )
-                    } + fullTracks.map { ft ->
-                        TypedResult(
-                            type = "track",
-                            track = TrackInfo(
-                                id = ft.id,
-                                title = ft.title,
-                                durationMs = ft.durationMs,
-                                artists = ft.artists.map { TrackArtistInfo(id = it.id, name = it.name) },
-                                coverUri = ft.coverUri,
-                            ),
-                        )
-                    }
-                    return@launchSafe
-                }
-                if (tab == "deezer") {
-                    val deezerArtists = withContext(DispatcherIO) {
-                        runCatching { io.github.audiz.fckcensor.DeezerClient.searchArtists(query) }
-                            .getOrDefault(emptyList())
-                    }
-                    val deezerTracks = withContext(DispatcherIO) {
-                        runCatching { io.github.audiz.fckcensor.DeezerClient.searchTracks(query) }
-                            .getOrDefault(emptyList())
-                    }
-                    deezerTracks.forEach { dz ->
-                        // Регистрируем контекст сразу, чтобы резолв работал
-                        // даже если плеер не найдёт трек в списках поиска.
-                        runCatching {
-                            io.github.audiz.fckcensor.YtmFallback.registerTrack(
-                                "dz:${dz.id}",
-                                FullTrackInfo(
-                                    id = "dz:${dz.id}",
-                                    title = dz.title,
-                                    durationMs = dz.durationSec * 1000,
-                                    artists = listOf(FullArtistInfo(id = 0, name = dz.artistName)),
-                                    coverUri = dz.coverUrl,
-                                ),
-                            )
-                        }
-                    }
-                    typedSearchResults = deezerArtists.map { da ->
-                        TypedResult(
-                            type = "artist",
-                            artist = ArtistInfo(id = "dz:${da.id}", name = da.name, coverUri = da.pictureUrl),
-                        )
-                    } + deezerTracks.map { dz ->
-                        TypedResult(
-                            type = "track",
-                            track = TrackInfo(
-                                id = "dz:${dz.id}",
-                                title = dz.title,
-                                durationMs = dz.durationSec * 1000,
-                                artists = listOf(TrackArtistInfo(id = 0, name = dz.artistName)),
-                                coverUri = dz.coverUrl,
-                            ),
-                        )
-                    }
-                    return@launchSafe
-                }
-                val results = withContext(DispatcherIO) {
-                    repository.searchFull(query, tab)
-                }
-                typedSearchResults = results
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                AppLogger.e("SearchViewModel", "Ошибка поиска по вкладке $tab: ${e.message}")
-                typedSearchResults = emptyList()
-            } finally {
-                typedSearchLoading = false
-            }
-        }
+        return withContext(DispatcherIO) { repository.searchFull(query, target.filter.key) }
     }
 
     /** Альбомы текущего экрана исполнителя (подгружаются из Яндекс Музыки). */
@@ -3346,6 +3160,9 @@ class SearchViewModel(private val repository: MusicRepository = MusicRepository(
         }
     }
 
+    val lastPlaylistDownloadReport get() = playlistManager.lastDownloadReport
+    fun dismissPlaylistDownloadReport() = playlistManager.dismissDownloadReport()
+
     val activePlaylistDownloadProgress: PlaylistDownloadProgress?
         get() = playlistManager.activeDownloadProgress
 
@@ -3431,8 +3248,10 @@ class SearchViewModel(private val repository: MusicRepository = MusicRepository(
 
     fun loadAllRemainingPages() = trackListCoordinator.loadAllRemainingPages()
 
-    fun downloadTrack(trackId: String, trackTitle: String, artistName: String) =
-        downloadManager.downloadTrack(trackId, trackTitle, artistName)
+    fun downloadTrack(track: FullTrackInfo) = downloadManager.downloadTrack(
+        track.id, track.title, track.artists.joinToString { it.name }, track.albums.firstOrNull()?.title,
+        track.albums.firstOrNull()?.year?.toString(), track.coverUri, track.version, track.durationMs,
+    )
 
     val isAlbumDownloading: Boolean get() = downloadManager.isTrackDownloading && downloadManager.albumDownloadTotal > 0
 
@@ -3520,8 +3339,9 @@ class SearchViewModel(private val repository: MusicRepository = MusicRepository(
     /**
      * Проверка, скачан ли трек на диск (в HQ или LQ или в корневую папку)
      */
-    fun isTrackDownloaded(artistName: String, trackTitle: String): Boolean =
-        downloadManager.isTrackDownloaded(artistName, trackTitle)
+    fun isTrackDownloaded(track: FullTrackInfo) = downloadManager.isTrackDownloaded(
+        track.artists.joinToString { it.name }, track.title, track.id, track.version,
+    )
 
 
 
@@ -3581,9 +3401,6 @@ class SearchViewModel(private val repository: MusicRepository = MusicRepository(
             it.realId?.removePrefix("local:") == cleanId
         }?.coverUri
             ?: searchResult?.result?.results?.firstOrNull {
-                it.track?.id == trackId || it.track?.id?.removePrefix("local:") == cleanId
-            }?.track?.coverUri
-            ?: typedSearchResults?.firstOrNull {
                 it.track?.id == trackId || it.track?.id?.removePrefix("local:") == cleanId
             }?.track?.coverUri
             ?: waveManager.currentWaveTrack?.takeIf {

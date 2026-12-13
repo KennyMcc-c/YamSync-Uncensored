@@ -42,6 +42,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         AppContextHolder.appContext = applicationContext
+        io.github.audiz.integrations.installAndroidSources(applicationContext)
 
         MediaPlaybackBridge.closeAppHandler = {
             try {

@@ -9,17 +9,12 @@ import io.ktor.client.statement.bodyAsText
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -46,7 +41,6 @@ object YmLibertyStore {
     const val TRACKS_COUNT = 1530
 
     private const val DATA_REPO = "gagayhhad-tech/ym-liberty-db"
-    private const val FCK_REPO = "Hazzz895/FckCensorData"
 
     /** Точные базы trackId→mp3. Порядок: сначала jsDelivr CDN (быстрый, без
      *  блокировок), потом HuggingFace (в РФ доступен, но медленнее), умирающий
@@ -55,16 +49,6 @@ object YmLibertyStore {
         "https://cdn.jsdelivr.net/gh/$DATA_REPO@main/list.json",
         "https://huggingface.co/datasets/gagayhhad-tech/ym-liberty-db/resolve/main/list.json",
         "https://raw.githubusercontent.com/$DATA_REPO/main/list.json",
-        "https://cdn.jsdelivr.net/gh/$FCK_REPO@main/list.json",
-        "https://huggingface.co/datasets/Hazzz895/fckcensordata/resolve/main/list.json",
-        "https://raw.githubusercontent.com/$FCK_REPO/main/list.json",
-    )
-
-    /** Треки, отмеченные пользователями ym-liberty как зацензуренные (ожидают добавления). */
-    private val REPORTS_MIRRORS = listOf(
-        "https://cdn.jsdelivr.net/gh/$DATA_REPO@main/reports.json",
-        "https://huggingface.co/datasets/gagayhhad-tech/ym-liberty-db/resolve/main/reports.json",
-        "https://raw.githubusercontent.com/$DATA_REPO/main/reports.json",
     )
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
@@ -72,10 +56,6 @@ object YmLibertyStore {
     /** yandexTrackId -> прямой URL mp3. null до первой успешной загрузки. */
     @kotlin.concurrent.Volatile
     private var tracks: Map<Long, String>? = null
-
-    /** ID треков из отчётов ym-liberty (заведомо зацензурены, замены ещё нет). */
-    @kotlin.concurrent.Volatile
-    private var reportedIds: Set<Long> = emptySet()
 
     @kotlin.concurrent.Volatile
     private var lastLoadMs: Long = 0L
@@ -109,14 +89,8 @@ object YmLibertyStore {
     /** Размер базы (0 — ещё не загружена). */
     val size: Int get() = tracks?.size ?: 0
 
-    /**
-     * Прямой URL расцензуренного MP3 для трека Яндекса.
-     * [realId] — числовой ID трека (без префиксов «local:» и «:albumId»).
-     */
-    suspend fun lookup(realId: Long): String? {
-        ensureLoaded()
-        return tracks?.get(realId)
-    }
+    /** On the playback path, only use the snapshot loaded in the background. */
+    fun loadedUrl(realId: Long): String? = tracks?.get(realId)
 
     suspend fun ensureLoaded(force: Boolean = false) {
         if (tracks == null) {
@@ -146,16 +120,7 @@ object YmLibertyStore {
                 }
                 return emptyMap()
             }
-            // Независимые каталоги загружаются параллельно и дополняют друг
-            // друга; ym-liberty имеет приоритет при одинаковом ID.
-            val lists = coroutineScope {
-                val liberty = async { loadFirst(LIST_MIRRORS.take(3)) }
-                val fck = async { loadFirst(LIST_MIRRORS.drop(3)) }
-                liberty.await() to fck.await()
-            }
-            val merged = HashMap<Long, String>()
-            for ((id, url) in lists.second) merged[id] = url
-            for ((id, url) in lists.first) merged[id] = url
+            val merged = loadFirst(LIST_MIRRORS)
             if (merged.isNotEmpty()) {
                 tracks = merged
                 lastLoadMs = currentTimeMillis()
@@ -165,26 +130,15 @@ object YmLibertyStore {
                     }
                 }.toString()
                 runCatching { cacheStore?.saveRaw(raw) }
-                CoreLogger.i("YmLiberty", "Базы загружены: ${merged.size} треков (ym-liberty + FckCensorData)")
+                CoreLogger.i("YmLiberty", "Загружено записей YM Liberty — ${merged.size}")
             } else {
                 CoreLogger.d("YmLiberty", "Не удалось загрузить list.json ни с одного зеркала")
             }
             // Отчёты о цензуре — независимо от основной базы, лучшее усилие
-            for (mirror in REPORTS_MIRRORS) {
-                val text = runCatching { client.get(mirror).bodyAsText() }.getOrNull() ?: continue
-                val ids = runCatching {
-                    json.parseToJsonElement(text).jsonArray
-                        .mapNotNull { it.jsonPrimitive.content.toLongOrNull() }.toSet()
-                }.getOrNull() ?: continue
-                if (ids.isNotEmpty()) { reportedIds = ids; break }
-            }
         } finally {
             loadMutex.unlock()
         }
     }
-
-    /** Помечен ли трек пользователями ym-liberty как зацензуренный (неблокирующе). */
-    fun isReportedCensored(realId: Long): Boolean = realId in reportedIds
 
     /**
      * Фоновая загрузка и автообновление базы: тянем сразу при старте
@@ -193,20 +147,14 @@ object YmLibertyStore {
      * каталоги на GitHub регулярно расширяются новыми треками.
      */
     fun startAutoRefresh(scope: CoroutineScope) {
-        scope.launch(Dispatchers.Default + SupervisorJob()) {
+        scope.launch(Dispatchers.Default) {
             while (isActive) {
-                runCatching { ensureLoaded(force = false) }
+                if (FckCensorSettings.control.liberty) ensureLoaded(force = false)
                 delay(12L * 60 * 60 * 1000)
             }
         }
     }
 
-    /**
-     * Трек ЕСТЬ в загруженной базе расцензуренных (неблокирующе, без сети).
-     * Само присутствие в каталоге = трек цензурный: такие сразу идут в
-     * автоподбор, даже если других сигналов цензуры нет (выбор Якова:
-     * каталоги в приоритете). false, пока база не загружена.
-     */
     fun containsLoaded(realId: Long): Boolean = tracks?.containsKey(realId) == true
 
     private fun parse(text: String): Map<Long, String> {

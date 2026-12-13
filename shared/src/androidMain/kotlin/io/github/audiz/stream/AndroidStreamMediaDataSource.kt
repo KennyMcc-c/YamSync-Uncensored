@@ -24,6 +24,7 @@ class AndroidStreamMediaDataSource(
     private val repository: MusicRepository,
     private val trackId: String,
     private val quality: String,
+    private val onClosed: (AndroidStreamMediaDataSource) -> Unit = {},
     private val onMetaLoaded: ((TrackStreamMeta) -> Unit)? = null
 ) : MediaDataSource() {
 
@@ -82,9 +83,10 @@ class AndroidStreamMediaDataSource(
         if (size <= 0 || position < 0L || offset < 0 || offset >= buffer.size) return 0
 
         return try {
-            val m = getOrFetchMeta() ?: return -1
+            val m = getOrFetchMeta() ?: if (isClosed.get()) return -1 else throw IOException("Нет данных потока")
             val totalSize = m.totalSizeBytes
-            if (totalSize <= 0L || position >= totalSize) return -1
+            if (totalSize <= 0L) throw IOException("Неизвестный размер потока")
+            if (position >= totalSize) return -1
 
             val bytesToRead = minOf(size.toLong(), totalSize - position).toInt()
             if (bytesToRead <= 0) return 0
@@ -123,12 +125,16 @@ class AndroidStreamMediaDataSource(
                 }
             }
 
-            if (totalCopied > 0) totalCopied else -1
+            when {
+                totalCopied > 0 -> totalCopied
+                isClosed.get() -> -1
+                else -> throw IOException("Поток оборвался до конца файла ($position из $totalSize)")
+            }
         } catch (e: IOException) {
             throw e
-        } catch (t: Throwable) {
-            AppLogger.e("AndroidStreamMediaDataSource", "Ошибка readAt (pos=$position, size=$size): ${t.message}", t)
-            -1
+        } catch (e: Exception) {
+            if (isClosed.get()) return -1
+            throw IOException("Ошибка чтения потока на позиции $position", e)
         }
     }
 
@@ -172,12 +178,13 @@ class AndroidStreamMediaDataSource(
                         val startByte = chunkIndex * chunkSize
                         val endByte = minOf(startByte + chunkSize - 1L, currentMeta.totalSizeBytes - 1L)
                         val enc = repository.fetchEncryptedRange(currentMeta.directUrl, startByte, endByte, currentMeta.userAgent)
+                        if (enc.size.toLong() != endByte - startByte + 1L) throw IOException("Неполный ответ аудиосервера")
                         val dec = when {
                             currentMeta.dzBlowfish -> io.github.audiz.fckcensor.DzCrypto.decryptChunk(enc, currentMeta.aesKey, startByte)
                             currentMeta.encrypted -> decryptAesCtrChunk(enc, currentMeta.aesKey, startByte)
                             else -> enc
                         }
-                        chunkCache[chunkIndex] = dec
+                        rememberChunk(chunkIndex, dec)
                         dec
                     }
                 } catch (e: Exception) {
@@ -238,7 +245,8 @@ class AndroidStreamMediaDataSource(
                 val startByte = chunkIndex * chunkSize
                 val endByte = minOf(startByte + chunkSize - 1L, m.totalSizeBytes - 1L)
                 val enc = repository.fetchEncryptedRange(m.directUrl, startByte, endByte, m.userAgent)
-                if (isActive && !isClosed.get() && requestGeneration == metaGeneration) {
+                if (isActive && !isClosed.get() && requestGeneration == metaGeneration &&
+                    enc.size.toLong() == endByte - startByte + 1L) {
                     val dec = when {
                         m.dzBlowfish -> io.github.audiz.fckcensor.DzCrypto.decryptChunk(enc, m.aesKey, startByte)
                         m.encrypted -> decryptAesCtrChunk(enc, m.aesKey, startByte)
@@ -246,7 +254,7 @@ class AndroidStreamMediaDataSource(
                     }
                     // Повторная проверка после дешифровки: refresh мог произойти,
                     // пока CPU обрабатывал большой чанк.
-                    if (requestGeneration == metaGeneration) chunkCache[chunkIndex] = dec
+                    if (requestGeneration == metaGeneration) rememberChunk(chunkIndex, dec)
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
@@ -257,8 +265,18 @@ class AndroidStreamMediaDataSource(
         prefetchJobs[chunkIndex] = job
     }
 
+    // Keep a small window around playback. Seeking backwards fetches evicted ranges again.
+    private fun rememberChunk(index: Long, data: ByteArray) {
+        if (isClosed.get()) return
+        chunkCache[index] = data
+        if (chunkCache.size > 12) {
+            for (key in chunkCache.keys) if (key !in index - 9..index + 2) chunkCache.remove(key)
+        }
+    }
+
     override fun close() {
         if (isClosed.compareAndSet(false, true)) {
+            onClosed(this)
             scope.cancel()
             prefetchJobs.values.forEach { it.cancel() }
             prefetchJobs.clear()

@@ -26,6 +26,8 @@ actual suspend fun torrentDownloadToLibrary(
     title: String,
     artist: String,
     storagePath: String,
+    selected: TorrentAudioFile?,
+    batch: Set<Int>,
 ): Boolean = withContext(Dispatchers.Default) {
     val file = IosTorrentEngine.open(magnet, -1) ?: return@withContext false
     val deadline = currentTimeMillis() + 20 * 60_000L
@@ -109,3 +111,5 @@ actual suspend fun torrentDeleteDownload(magnet: String): Boolean {
     }
     return deleted
 }
+
+internal actual suspend fun torrentContents(magnet: String, timeoutSeconds: Int): List<TorrentAudioFile>? = null

@@ -1,5 +1,9 @@
 package io.github.audiz.ui
 
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.material3.OutlinedButton
+
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -17,14 +21,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.DownloadForOffline
+import androidx.compose.foundation.clickable
+import androidx.compose.ui.semantics.Role
+import io.github.audiz.getPlatform
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -33,7 +38,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -42,13 +46,12 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import io.github.audiz.fckcensor.TorrentRegistry
 import io.github.audiz.fckcensor.TorrentSearch
 import io.github.audiz.AppConfigKeys
 import io.github.audiz.loadAppConfig
 import io.github.audiz.saveAppConfig
 
-private fun fmtSize(bytes: Long): String = when {
+internal fun fmtSize(bytes: Long): String = when {
     bytes >= 1L shl 30 -> "${formatTorrentDecimal(bytes / 1073741824.0, 1)} ГБ"
     bytes >= 1L shl 20 -> "${formatTorrentDecimal(bytes / 1048576.0, 1)} МБ"
     bytes >= 1L shl 10 -> "${formatTorrentDecimal(bytes / 1024.0, 0)} КБ"
@@ -85,6 +88,11 @@ fun TorrentSearchScreen(
     onQueryChange: (String) -> Unit,
     results: List<TorrentSearch.Result>,
     searching: Boolean,
+    direct: Boolean,
+    quality: String,
+    onTracker: (Boolean, String) -> Unit,
+    loginRequired: Boolean,
+    onAccount: () -> Unit,
     error: String?,
     engineReport: String,
     fallbackQuery: String?,
@@ -94,6 +102,8 @@ fun TorrentSearchScreen(
     onDownloadMagnet: (String) -> Unit,
     onClose: () -> Unit,
 ) {
+    val browseFiles = remember { getPlatform().name.startsWith("Android") }
+    val actionLabel = if (browseFiles) "Выбрать треки" else "Скачать"
     var showRuTrackerLogin by remember { mutableStateOf(false) }
     var hasRuTrackerSession by remember { mutableStateOf(!loadAppConfig(AppConfigKeys.RUTRACKER_COOKIE).isNullOrBlank()) }
     var hasRuTrackerUserAgent by remember {
@@ -109,19 +119,7 @@ fun TorrentSearchScreen(
     }
     var ruTrackerCookieError by remember { mutableStateOf<String?>(null) }
     val uriHandler = LocalUriHandler.current
-    val status by produceState<String?>(initialValue = TorrentRegistry.lastStatus) {
-        while (true) {
-            value = TorrentRegistry.lastStatus
-            kotlinx.coroutines.delay(500)
-        }
-    }
-    val torrentProgress by produceState<TorrentRegistry.Progress?>(initialValue = TorrentRegistry.lastProgress) {
-        while (true) {
-            value = TorrentRegistry.lastProgress
-            kotlinx.coroutines.delay(500)
-        }
-    }
-
+    val closeFocus = remember { FocusRequester() }
     Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
         Column(modifier = Modifier.fillMaxSize().padding(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -131,38 +129,21 @@ fun TorrentSearchScreen(
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.weight(1f),
                 )
-                IconButton(onClick = onClose) {
+                IconButton(onClick = onClose, modifier = Modifier.focusRequester(closeFocus)) {
                     Icon(Icons.Filled.Close, contentDescription = "Закрыть")
                 }
             }
-            Text(
-                "Источники: RuTor, NNM-Club, RuTracker и другие независимые каталоги. " +
-                    "RuTracker может потребовать вход и доступен не всегда из-за Cloudflare. " +
-                    "Потоковый запуск отключён: скачивание идёт через DHT и пиров, затем трек доступен как локальный файл.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = { showRuTrackerLogin = true }, enabled = !searching) {
-                    Text(
-                        when {
-                            ruTrackerNeedsUserAgent -> "RuTracker: укажите User-Agent"
-                            hasRuTrackerSession -> "RuTracker: cookie сохранены"
-                            else -> "Вход в RuTracker"
-                        },
-                    )
-                }
-            }
-            Spacer(modifier = Modifier.height(4.dp))
-
             OutlinedTextField(
                 value = query,
                 onValueChange = onQueryChange,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().searchNavigation(closeFocus, query.isEmpty()),
                 placeholder = { Text("Исполнитель — название, или magnet:…") },
                 singleLine = true,
                 trailingIcon = {
-                    IconButton(onClick = onSearch, enabled = !searching) {
+                    IconButton(onClick = {
+                        if (query.trim().startsWith("magnet:", ignoreCase = true)) onDownloadMagnet(query.trim())
+                        else onSearch()
+                    }, enabled = !searching && query.isNotBlank()) {
                         if (searching) {
                             CircularProgressIndicator(
                                 modifier = Modifier.width(20.dp).height(20.dp),
@@ -176,88 +157,75 @@ fun TorrentSearchScreen(
             )
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Вставленная magnet-ссылка: скачиваем без поисковых сайтов.
-            val trimmed = query.trim()
-            if (trimmed.startsWith("magnet:", ignoreCase = true)) {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                ) {
-                    Row(
-                        modifier = Modifier.padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Magnet-ссылка распознана", fontWeight = FontWeight.Bold)
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                item {
+                    if (io.github.audiz.torrent.Trackers.direct != null) {
+                        TrackerSelector(direct, quality, onTracker)
+                    } else Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(onClick = { showRuTrackerLogin = true }, enabled = !searching) {
                             Text(
-                                "Файл будет скачан напрямую через DHT и пиров.",
-                                style = MaterialTheme.typography.bodySmall,
+                                when {
+                                    ruTrackerNeedsUserAgent -> "RuTracker: укажите User-Agent"
+                                    hasRuTrackerSession -> "RuTracker: cookie сохранены"
+                                    else -> "Вход в RuTracker"
+                                },
                             )
                         }
-                        Button(onClick = { onDownloadMagnet(trimmed) }) { Text("Скачать") }
                     }
                 }
-                Spacer(modifier = Modifier.height(8.dp))
-            }
+                item {
+                    // До подтверждения выбора читаем только метаданные.
+                    val trimmed = query.trim()
+                    if (trimmed.startsWith("magnet:", ignoreCase = true)) {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Magnet-ссылка распознана", fontWeight = FontWeight.Bold)
+                                    Text(
+                                        "Сначала получим список файлов от пиров.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                }
+                                Button(onClick = { onDownloadMagnet(trimmed) }) { Text(actionLabel) }
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(8.dp))
+                    }
 
-            error?.let {
-                Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
-                Spacer(modifier = Modifier.height(8.dp))
-            }
-            fallbackQuery?.let {
-                Text(
-                    "Дополнительно объединены результаты упрощённого запроса «$it».",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.tertiary,
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-            }
-            if (!searching && engineReport.isNotBlank()) {
-                Text(
-                    "Движки: $engineReport",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-            }
-
-            val activeProgress = torrentProgress
-            if (activeProgress != null || !status.isNullOrBlank()) {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                ) {
-                    Column(modifier = Modifier.padding(12.dp)) {
+                    if (direct && loginRequired && !trimmed.startsWith("magnet:", ignoreCase = true)) {
+                        OutlinedButton(onClick = onAccount, modifier = Modifier.fillMaxWidth()) {
+                            Text("Для поиска нужен вход в RuTracker. Открыть настройки")
+                        }
+                    }
+                    error?.let {
+                        Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+                        Spacer(modifier = Modifier.height(8.dp))
+                    }
+                    fallbackQuery?.let {
                         Text(
-                            activeProgress?.message ?: status.orEmpty(),
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.SemiBold,
+                            "Дополнительно объединены результаты упрощённого запроса «$it».",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.tertiary,
                         )
                         Spacer(modifier = Modifier.height(8.dp))
-                        if (activeProgress != null) {
-                            LinearProgressIndicator(
-                                progress = { activeProgress.percent / 100f },
-                                modifier = Modifier.fillMaxWidth().height(6.dp),
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                "${activeProgress.percent}% · " +
-                                    "${fmtSize(activeProgress.downloadedBytes)} из ${fmtSize(activeProgress.totalBytes)} · " +
-                                    "пиров: ${activeProgress.peers}",
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                        } else {
-                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(6.dp))
-                        }
+                    }
+                    if (!searching && engineReport.isNotBlank()) {
+                        Text(
+                            "Движки: $engineReport",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
                     }
                 }
-                Spacer(modifier = Modifier.height(8.dp))
-            }
-
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                items(results, key = { it.infoHash }) { r ->
+                items(results, key = { it.topicId ?: it.infoHash }) { r ->
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp),
@@ -267,7 +235,11 @@ fun TorrentSearchScreen(
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
+                            val open = { onDownload(r) }
+                            val target = if (browseFiles) {
+                                Modifier.clickable(role = Role.Button, onClickLabel = "Открыть список треков", onClick = open)
+                            } else Modifier
+                            Column(modifier = Modifier.weight(1f).then(target)) {
                                 Text(
                                     r.title,
                                     style = MaterialTheme.typography.bodyLarge,
@@ -279,24 +251,10 @@ fun TorrentSearchScreen(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
-                                if (activeProgress?.infoHash.equals(r.infoHash, ignoreCase = true)) {
-                                    Spacer(modifier = Modifier.height(6.dp))
-                                    LinearProgressIndicator(
-                                        progress = { activeProgress!!.percent / 100f },
-                                        modifier = Modifier.fillMaxWidth().height(4.dp),
-                                    )
-                                    Text(
-                                        "Выбранный файл: ${activeProgress!!.percent}%",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.primary,
-                                    )
-                                }
                             }
-                            IconButton(onClick = { onDownload(r) }) {
-                                Icon(Icons.Filled.DownloadForOffline, contentDescription = "Скачать с торрента")
-                            }
-                            IconButton(onClick = { onDelete(r) }) {
-                                Icon(Icons.Filled.DeleteOutline, contentDescription = "Удалить торрент-загрузку")
+                            if (!browseFiles) TextButton(onClick = open) { Text(actionLabel) }
+                            if (r.topicId == null) IconButton(onClick = { onDelete(r) }) {
+                                Icon(Icons.Filled.DeleteOutline, contentDescription = "Удалить торрент-кэш")
                             }
                         }
                     }

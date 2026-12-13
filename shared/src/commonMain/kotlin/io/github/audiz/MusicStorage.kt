@@ -28,7 +28,11 @@ data class LocalAudioFileInfo(
 expect fun inspectLocalAudioFile(path: String): LocalAudioFileInfo
 
 /** Записать через .part и опубликовать конечный файл только после проверки аудиоконтейнера и длительности. */
-expect fun saveVerifiedTrackFile(basePath: String, artist: String, fileName: String, bytes: ByteArray): LocalAudioFileInfo
+expect fun saveVerifiedTrackFile(
+    basePath: String, artist: String, fileName: String, bytes: ByteArray, expectedDurationMs: Long = 0L,
+): LocalAudioFileInfo
+
+expect fun canWriteMusicFolder(path: String): Boolean
 
 /** Файл трека, открытый для последовательной записи кусками (без загрузки целиком в память). */
 interface TrackFileWriter {

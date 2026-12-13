@@ -77,7 +77,7 @@ internal fun PlaylistTrackRow(
     )
     val title = track.title.ifBlank { "Без названия" }
     val album = track.albums.firstOrNull()?.title.orEmpty()
-    var showSourcePicker by remember(track.id) { mutableStateOf(false) }
+    val showVersions = LocalShowVersions.current
     var showFileProperties by remember(track.id) { mutableStateOf(false) }
     val localFilePath = track.realId?.takeIf(::isLocalTrackId) ?: track.id.takeIf(::isLocalTrackId)
     val albumId = track.albums.firstOrNull()?.id?.takeIf { it > 0L }
@@ -177,7 +177,7 @@ internal fun PlaylistTrackRow(
                         PlaylistTrackMenu(
                             onAddToPlaylist, onQueue, onRemove, extraMenuItems,
                             onChooseSource = if (isLocalTrackId(track.id)) null else {
-                                { showSourcePicker = true }
+                                { showVersions(track) }
                             },
                             onDownload = if (isLocalTrackId(track.id)) null else onDownload,
                             onShowProperties = localFilePath?.let { { showFileProperties = true } },
@@ -218,9 +218,6 @@ internal fun PlaylistTrackRow(
         }
     }
 
-    if (showSourcePicker) {
-        TrackSourcePickerDialog(track = track, onDismiss = { showSourcePicker = false })
-    }
     if (showFileProperties && localFilePath != null) {
         LocalAudioPropertiesDialog(localFilePath, onDismiss = { showFileProperties = false })
     }
@@ -346,7 +343,7 @@ private fun PlaylistTrackMenu(
             }
             if (onChooseSource != null) {
                 DropdownMenuItem(
-                    text = { Text("Источник аудио…", maxLines = 1) },
+                    text = { Text("Другие версии…", maxLines = 1) },
                     leadingIcon = { Icon(Icons.Filled.Album, contentDescription = null) },
                     onClick = { expanded = false; onChooseSource() },
                     modifier = Modifier.pointerHoverIcon(PointerIcon.Hand),

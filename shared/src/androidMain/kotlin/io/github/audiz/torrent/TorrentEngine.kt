@@ -1,5 +1,7 @@
 package io.github.audiz.torrent
 
+import com.frostwire.jlibtorrent.FileStorage
+import com.frostwire.jlibtorrent.TorrentFlags
 import com.frostwire.jlibtorrent.Priority
 import com.frostwire.jlibtorrent.SessionManager
 import com.frostwire.jlibtorrent.TorrentHandle
@@ -12,6 +14,8 @@ import io.github.audiz.util.AppLogger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -24,21 +28,9 @@ import java.util.concurrent.ConcurrentHashMap
 /**
  * Торрент-движок поверх jlibtorrent (libtorrent 2.1, frostwire AAR).
  *
- * Протокол (DHT/пиры/магниты) не блокируется РКН — работает без VPN, это
- * и есть смысл функции «с торрента». Задачи:
- *  - поднять торрент по magnet (.torrent-файлы тоже можно: magnet собираем
- *    из infohash, metadata качаем через DHT/пиры);
- *  - выбрать аудио-файл (по индексу из TorrentRegistry или самый крупный
- *    .mp3/.flac/.m4a/.ogg в раздаче);
- *  - качать СТРОГО последовательно (setSequentialDownload), чтобы плееру
- *    хватало первых кусков сразу — потоковое воспроизведение;
- *  - отдавать произвольные диапазоны байт (MediaDataSource ждёт readAt с
- *    любого смещения — перемотка работает, куски догоняются по приоритету);
- *  - по окончании файла отдавать его путь для «Скачать с торрента»
- *    (копирование в музыкальную библиотеку делает вызывающий код).
- *
- * Сессия одна на приложение, живёт пока живёт процесс. Раздача после
- * скачивания продолжается в пределах сессии (отдаём сколько смогли).
+ * Просмотр состава получает только метаданные. Загрузка из диалога
+ * использует индекс выбранного файла. Для старого MediaDataSource
+ * остаётся отдельный путь чтения по смещению.
  */
 object TorrentEngine {
 
@@ -90,61 +82,89 @@ object TorrentEngine {
 
     /** infoHash из magnet/реестра → нижний регистр без префиксов. */
     fun normalizeHash(magnetOrHash: String): String {
-        val m = Regex("btih:([0-9a-fA-F]{40})").find(magnetOrHash)
-        val raw = m?.groupValues?.get(1)
+        val raw = torrentHash(magnetOrHash)
             ?: magnetOrHash.trim().removePrefix("torrent:").substringBefore(':')
         return raw.lowercase()
     }
 
     private fun magnetUri(magnetOrHash: String, displayName: String?): String {
-        if (magnetOrHash.startsWith("magnet:")) return TorrentRegistry.withTrackers(magnetOrHash)
+        if (magnetOrHash.startsWith("magnet:", ignoreCase = true)) return TorrentRegistry.withTrackers(magnetOrHash)
         return TorrentRegistry.magnetOf(magnetOrHash, displayName)
     }
 
-    /**
-     * Открыть торрент: скачать metadata (если magnet), добавить в сессию,
-     * выбрать файл, настроить приоритеты. null — не вышло (нет пиров/таймаут).
-     */
-    suspend fun open(magnetOrHash: String, preferredFileIndex: Int = -1): OpenResult? =
+    private fun root(hash: String): File {
+        require(hash.matches(Regex("[0-9a-f]{40}"))) { "Нужна magnet-ссылка с BTIH из 40 символов" }
+        return File(dir(), hash).apply { mkdirs() }
+    }
+
+    // One cached descriptor per hash. The list and the eventual download must refer
+    // to the same metadata, even if a different release has the same album name.
+    /** A tracker descriptor can contain an account-specific announce URL. Keep it
+     * only in the private cache and pass the bare infohash to the rest of the app. */
+    internal suspend fun keepDescriptor(bytes: ByteArray): String = openMutex.withLock {
+        require(bytes.size in 1..16_777_216)
+        val info = TorrentInfo.bdecode(bytes)
+        val hash = checkNotNull(info.infoHashV1()?.toHex()).lowercase()
+        require(hash.matches(Regex("[a-f0-9]{40}")) && hash.any { it != '0' })
+        val target = File(dir(), "$hash.torrent")
+        val tmp = File.createTempFile("topic-", ".tmp", dir())
+        try {
+            tmp.writeBytes(bytes)
+            check(tmp.renameTo(target)) { "Не удалось сохранить описание раздачи" }
+        } finally { tmp.delete() }
+        "magnet:?xt=urn:btih:$hash&yamsync=private"
+    }
+
+    private suspend fun metadata(magnet: String, hash: String, timeoutSeconds: Int = 45): TorrentInfo {
+        val folder = root(hash)
+        val descriptor = File(dir(), "$hash.torrent")
+        fun checked(bytes: ByteArray): TorrentInfo {
+            val info = TorrentInfo.bdecode(bytes)
+            require(info.infoHashV1()?.toHex().equals(hash, ignoreCase = true)) { "Раздача не совпадает с magnet" }
+            val files = info.files()
+            require(files.numFiles() in 1..50000)
+            for (i in 0 until files.numFiles()) {
+                require(!files.fileFlags(i).and_(FileStorage.FLAG_SYMLINK).nonZero()) { "В раздаче есть ссылки на файлы" }
+                require(File(folder, files.filePath(i)).canonicalPath.startsWith(folder.canonicalPath + "/"))
+            }
+            return info
+        }
+        if (descriptor.isFile && descriptor.length() in 1L..16_777_216L) {
+            runCatching { checked(descriptor.readBytes()) }.getOrNull()?.let { return it }
+        }
+        check(!magnet.endsWith("&yamsync=private")) { "Откройте тему RuTracker заново" }
+        val bytes = session.fetchMagnet(magnetUri(magnet, null), timeoutSeconds, folder)
+            ?: error("Не удалось получить список файлов от пиров")
+        currentCoroutineContext().ensureActive()
+        val info = checked(bytes)
+        if (bytes.size <= 16_777_216) runCatching { descriptor.writeBytes(bytes) }
+        return info
+    }
+
+    suspend fun contents(magnet: String, timeoutSeconds: Int = 45): List<TorrentAudioFile> = openMutex.withLock {
+        ensureSession()
+        val info = metadata(magnet, normalizeHash(magnet), timeoutSeconds)
+        val files = info.files()
+        (0 until files.numFiles()).mapNotNull { i ->
+            if (files.padFileAt(i)) null
+            else TorrentAudioFile(i, files.filePath(i), files.fileSize(i)).takeIf { it.isSelectable() }
+        }
+    }
+
+    suspend fun open(magnetOrHash: String, preferredFileIndex: Int = -1, batch: Set<Int> = emptySet()): OpenResult? =
         openMutex.withLock {
             ensureSession()
             val hash = normalizeHash(magnetOrHash)
-            if (preferredFileIndex >= 0) {
-                metas[metaKey(hash, preferredFileIndex)]?.let { return it }
-            } else {
-                anyMeta(hash)?.let { return it }
+            if (batch.isEmpty()) {
+                if (preferredFileIndex >= 0) {
+                    metas[metaKey(hash, preferredFileIndex)]?.let { return it }
+                } else anyMeta(hash)?.let { return it }
             }
 
-            TorrentRegistry.lastStatus = "Подключаюсь к пирам (DHT)…"
-            val bytes = runCatching {
-                // 45 с на metadata — на мобильной сети первый контакт может быть долгим
-                session.fetchMagnet(magnetUri(magnetOrHash, null), 45, dir())
-            }.getOrElse {
-                AppLogger.e("TorrentEngine", "fetchMagnet: ${it.message}", it)
-                null
-            } ?: run {
-                TorrentRegistry.lastStatus = "Не удалось получить сведения о раздаче (нет пиров?)"
-                return null
-            }
-            val ti = runCatching { TorrentInfo.bdecode(bytes) }.getOrNull() ?: run {
-                TorrentRegistry.lastStatus = "Получены повреждённые сведения о раздаче"
-                return null
-            }
-            // fetchMagnet уже мог добавить раздачу в сессию. Повторный
-            // download безопасен для существующего handle, ошибку дубликата
-            // не считаем отказом открытия.
-            runCatching { session.download(ti, dir()) }
-                .onFailure { AppLogger.d("TorrentEngine", "Раздача уже в сессии: ${it.message}") }
-
-            val handle = session.find(ti)
-            if (handle == null || !handle.isValid) {
-                TorrentRegistry.lastStatus = "Торрент не добавился в сессию"
-                return null
-            }
-            handles[hash] = handle
-
+            val ti = metadata(magnetOrHash, hash)
             val fs = ti.files()
             val count = fs.numFiles()
+            if (preferredFileIndex >= count || count == 0) return null
             val fileIndex = pickFileIndex(fs, count, preferredFileIndex)
             val fileName = fs.fileName(fileIndex)
             val totalSize = fs.fileSize(fileIndex)
@@ -156,17 +176,34 @@ object TorrentEngine {
             // Качаем только открытые файлы, остальные — игнор. Если пользователь
             // открыл другой трек той же раздачи, прежний файл не отключаем:
             // его DataSource продолжает читаться по собственной мете.
-            val priorities = Array(count) { Priority.IGNORE }
+            // Tell libtorrent the entire selection before resuming the first file.
+            // Otherwise a completed song can drop the peer before the next song is requested.
+            val priorities = Array(count) { if (it in batch) Priority.SEVEN else Priority.IGNORE }
             priorities[fileIndex] = Priority.SEVEN
             metas.values.filter { it.infoHash == hash && it.fileIndex in 0 until count }
                 .forEach { priorities[it.fileIndex] = Priority.SEVEN }
+            // SessionManager.download adds asynchronously. Keep payload disabled
+            // until the handle exists and file priorities have been submitted.
+            if (session.find(ti)?.isValid != true) {
+                session.download(ti, root(hash), null, priorities, null, TorrentFlags.UPLOAD_MODE)
+            }
+            val handle = kotlinx.coroutines.withTimeoutOrNull(8_000) {
+                var current = session.find(ti)
+                while (current?.isValid != true) {
+                    delay(50)
+                    current = session.find(ti)
+                }
+                current
+            } ?: return null
+            handles[hash] = handle
             handle.prioritizeFiles(priorities)
-            runCatching { handle.setFlags(com.frostwire.jlibtorrent.TorrentFlags.SEQUENTIAL_DOWNLOAD) }
-            runCatching { handle.resume() }
+            handle.unsetFlags(TorrentFlags.UPLOAD_MODE)
+            handle.setFlags(TorrentFlags.SEQUENTIAL_DOWNLOAD)
+            handle.resume()
             handle.setPieceDeadline(firstPiece, 0)
 
             val actualSavePath = runCatching { handle.savePath() }.getOrNull()
-                ?.takeIf { it.isNotBlank() } ?: dir().absolutePath
+                ?.takeIf { it.isNotBlank() } ?: root(hash).absolutePath
             val meta = OpenResult(
                 infoHash = hash,
                 fileIndex = fileIndex,
@@ -208,7 +245,7 @@ object TorrentEngine {
 
     private fun progressLoop(hash: String, handle: TorrentHandle, meta: OpenResult) {
         scope.launch {
-            while (isActive && handle.isValid) {
+            while (isActive && handles[hash] === handle && handle.isValid) {
                 val st = runCatching { handle.status() }.getOrNull() ?: break
                 val value = selectedFileProgress(meta, handle)
                 val speed = formatSpeed(st.downloadRate().toLong())
@@ -350,10 +387,7 @@ object TorrentEngine {
      *  finish-флаг всей раздачи: остальные файлы могут быть выключены. */
     fun isComplete(meta: OpenResult): Boolean {
         val handle = handles[meta.infoHash]
-        if (handle == null) {
-            val file = File(meta.filePath)
-            return file.isFile && file.length() >= meta.totalSize
-        }
+        if (handle == null || !handle.isValid) return false
         return selectedFileProgress(meta, handle).complete
     }
 
@@ -380,6 +414,7 @@ object TorrentEngine {
     /** Освободить торрент (при закрытии data source / очистке реестра). */
     fun release(hash: String) {
         handles.remove(hash)?.let { h ->
+            runCatching { h.pause() }
             runCatching { session.remove(h) }
         }
         metas.entries.removeAll { (_, meta) -> meta.infoHash == hash }
@@ -389,11 +424,17 @@ object TorrentEngine {
     fun delete(hashOrMagnet: String): Boolean {
         val hash = normalizeHash(hashOrMagnet)
         val openedFiles = metas.values.filter { it.infoHash == hash }.map { File(it.filePath) }.distinct()
-        if (openedFiles.isEmpty()) return false
+        if (!hash.matches(Regex("[0-9a-f]{40}"))) return false
+        val descriptor = File(dir(), "$hash.torrent")
+        if (openedFiles.isEmpty() && !descriptor.exists()) return false
         release(hash)
-        var deleted = true
+        var deleted = !descriptor.exists() || descriptor.delete()
         val root = dir().canonicalFile
         for (file in openedFiles) {
+            if (!file.canonicalPath.startsWith(root.path + "/" + hash + "/")) {
+                deleted = false
+                continue
+            }
             if (file.exists() && !file.delete()) deleted = false
             var parent = file.parentFile
             while (parent != null && parent.canonicalFile != root && parent.listFiles()?.isEmpty() == true) {

@@ -1,5 +1,17 @@
 package io.github.audiz.ui
 
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.material3.Surface
+import io.github.audiz.search.VersionRow
+import io.github.audiz.search.VersionBatch
+import io.github.audiz.search.VersionSearch
+import io.github.audiz.search.VersionQuery
+import io.github.audiz.search.runVersionSearch
+import io.github.audiz.search.uniqueTracks
+import io.github.audiz.torrent.TorrentPicker
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -31,160 +43,142 @@ import androidx.compose.ui.unit.dp
 import io.github.audiz.fckcensor.DeezerClient
 import io.github.audiz.fckcensor.DeezerGateway
 import io.github.audiz.fckcensor.YtmFallback
-import io.github.audiz.fckcensor.YtmMatcher
 import io.github.audiz.models.FullTrackInfo
 import kotlinx.coroutines.CancellationException
 
-/**
- * Диалог ручного выбора источника аудио (меню трека → «Источник аудио…»).
- * Позволяет принудительно выбрать конкретную версию, если автоматический
- * подбор нашёл цензурную копию (на YouTube официальные загрузки часто «чистые»).
- */
+internal val LocalShowVersions = androidx.compose.runtime.staticCompositionLocalOf<(FullTrackInfo) -> Unit> { {} }
+
 @Composable
-internal fun TrackSourcePickerDialog(track: FullTrackInfo, onDismiss: () -> Unit) {
-    var alternatives by remember(track.id) { mutableStateOf<List<YtmMatcher.Candidate>?>(null) }
-    var loadFailed by remember(track.id) { mutableStateOf(false) }
-    var isSearching by remember(track.id) { mutableStateOf(true) }
+internal fun TrackSourcePickerDialog(
+    track: FullTrackInfo,
+    search: VersionSearch,
+    currentAudio: String? = null,
+    currentKbps: Int? = null,
+    picker: TorrentPicker,
+    onDismiss: () -> Unit,
+) {
+    var inspecting by remember(track.id) { mutableStateOf<VersionRow?>(null) }
+    val batches = remember(track.id) { mutableStateListOf<VersionBatch>() }
+    val pending = remember(track.id) { mutableStateListOf<String>() }
     var searchAttempt by remember(track.id) { mutableStateOf(0) }
     var selected by remember(track.id) { mutableStateOf(YtmFallback.getOverride(track.id)) }
-
-    LaunchedEffect(track.id, searchAttempt) {
-        alternatives = null
-        loadFailed = false
-        isSearching = true
+    val artist = remember(track.id) { VersionQuery.from(track).artist }
+    suspend fun load(sources: List<io.github.audiz.search.VersionLookup>) {
+        pending.addAll(sources.map { it.source })
         try {
-            val result = YtmFallback.listAlternatives(track.id, track) { partial ->
-                // Не ждём остальные запросы, если часть источников уже ответила.
-                if (partial.isNotEmpty()) alternatives = partial
+            runVersionSearch(sources) { result ->
+                pending.remove(result.source)
+                val index = batches.indexOfFirst { it.source == result.source }
+                if (index < 0) batches.add(result)
+                else if (result.error == null) batches[index] = result
+                else batches[index] = batches[index].copy(error = result.error)
             }
-            alternatives = result
-        } catch (e: Exception) {
-            if (e is CancellationException) throw e
-            loadFailed = true
         } finally {
-            isSearching = false
+            pending.removeAll(sources.map { it.source }.toSet())
         }
     }
+    LaunchedEffect(track.id, searchAttempt) { load(search.sources(track)) }
+    inspecting?.let { candidate ->
+        VersionQualityDialog(candidate, search, currentAudio, currentKbps, close = { inspecting = null }) { audio ->
+            YtmFallback.selectVersion(track.id, audio)
+            onDismiss()
+        }
+        return
+    }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Источник аудио", maxLines = 1) },
-        text = {
-            Column(
-                Modifier
-                    .heightIn(max = 420.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Text(
-                    track.title,
-                    style = MaterialTheme.typography.titleSmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Column(Modifier.selectableGroup()) {
-                    SourceRow(
-                        title = "Авто (по умолчанию)",
-                        subtitle = when {
-                            io.github.audiz.fckcensor.YtmCatalog.isYtmTrackId(track.id) ->
-                                "Напрямую с YouTube Music — без подбора замен"
-                            DeezerClient.isDeezerTrackId(track.id) && DeezerGateway.isLoggedIn ->
-                                "Полный трек с Deezer — без подбора замен"
-                            DeezerClient.isDeezerTrackId(track.id) ->
-                                "Напрямую с Deezer (превью 30 с) — без подбора замен"
-                            else -> "Приложение сам выбирает лучший источник"
-                        },
-                        checked = selected == null,
-                    ) {
-                        YtmFallback.setOverride(track.id, null)
-                        selected = null
-                    }
-                    if (DeezerClient.isDeezerTrackId(track.id)) {
-                        // Для трека из каталога Deezer «оригинал Яндекса» не
-                        // существует — вместо него родная версия с Deezer:
-                        // полный трек при входе в аккаунт, иначе превью 30 с.
-                        val dzSubtitle = if (DeezerGateway.isLoggedIn)
-                            "Полный трек с Deezer · твой аккаунт"
-                        else
-                            "Превью 30 секунд — для полного трека войди в Deezer в настройках"
-                        SourceRow(
-                            title = "Оригинал Deezer",
-                            subtitle = dzSubtitle,
-                            checked = selected == YtmFallback.DZ_ORIGINAL_OVERRIDE,
-                        ) {
-                            YtmFallback.setOverride(track.id, YtmFallback.DZ_ORIGINAL_OVERRIDE)
-                            selected = YtmFallback.DZ_ORIGINAL_OVERRIDE
-                        }
-                    } else if (!io.github.audiz.fckcensor.YtmCatalog.isYtmTrackId(track.id)) {
-                        // У ytm:-трека «оригинала Яндекса» не существует — строка не нужна
-                        SourceRow(
-                            title = "Оригинал Яндекс Музыки",
-                            subtitle = "Цензура как в Яндексе — без замен",
-                            checked = selected == YtmFallback.ORIGINAL_OVERRIDE,
-                        ) {
-                            YtmFallback.setOverride(track.id, YtmFallback.ORIGINAL_OVERRIDE)
-                            selected = YtmFallback.ORIGINAL_OVERRIDE
-                        }
-                    }
+    val recordings = batches.uniqueTracks()
+    val close = { if (picker.state != null) picker.close() else onDismiss() }
+    Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(modifier = Modifier.widthIn(max = 620.dp).fillMaxWidth(.94f),
+            shape = MaterialTheme.shapes.extraLarge) {
+            Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Другие версии · ${track.title}", modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    TextButton(onClick = close) { Text(if (picker.state == null) "Готово" else "Назад") }
                 }
-
-                when {
-                    alternatives.isNullOrEmpty() && isSearching ->
-                        Text(
-                            "Ищу варианты…",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(top = 8.dp),
-                        )
-                    loadFailed && alternatives.isNullOrEmpty() ->
-                        Text(
-                            "Не удалось завершить поиск вариантов",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.padding(top = 8.dp),
-                        )
-                    alternatives.isNullOrEmpty() ->
-                        Text(
-                            "Источники не вернули подходящих версий",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(top = 8.dp),
-                        )
-                    else -> {
-                        Text(
-                            if (isSearching) "Найденные версии · поиск продолжается…" else "Найденные версии",
-                            style = MaterialTheme.typography.labelLarge,
-                            modifier = Modifier.padding(top = 8.dp),
-                        )
-                        Column(Modifier.selectableGroup()) {
-                            alternatives.orEmpty().forEach { cand ->
-                                val dur = if (cand.durationSec > 0) " · ${cand.durationSec / 60}:${(cand.durationSec % 60).toString().padStart(2, '0')}" else ""
-                                val marker = if (YtmMatcher.hasUncensoredMarker(cand.title)) " · без цензуры?" else ""
-                                SourceRow(
-                                    title = cand.title,
-                                    subtitle = (cand.uploader + dur + marker).trim(' ', '·'),
-                                    checked = selected == cand.videoId,
-                                ) {
-                                    YtmFallback.setOverride(track.id, cand.videoId)
-                                    selected = cand.videoId
-                                }
+                Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Column(Modifier.selectableGroup()) {
+                        SourceRow(
+                            title = "Как в настройках",
+                            subtitle = when {
+                                io.github.audiz.fckcensor.YtmCatalog.isYtmTrackId(track.id) ->
+                                    "Напрямую с YouTube Music — без подбора замен"
+                                DeezerClient.isDeezerTrackId(track.id) && DeezerGateway.isLoggedIn ->
+                                    "Полный трек с Deezer — без подбора замен"
+                                DeezerClient.isDeezerTrackId(track.id) ->
+                                    "Напрямую с Deezer (превью 30 с) — без подбора замен"
+                                else -> "Автозамена только по ID из включённых баз"
+                            },
+                            checked = selected == null,
+                        ) {
+                            YtmFallback.setOverride(track.id, null)
+                            selected = null
+                        }
+                        if (DeezerClient.isDeezerTrackId(track.id)) {
+                            // Для трека из каталога Deezer «оригинал Яндекса» не
+                            // существует — вместо него родная версия с Deezer:
+                            // полный трек при входе в аккаунт, иначе превью 30 с.
+                            val dzSubtitle = if (DeezerGateway.isLoggedIn)
+                                "Полный трек с Deezer · твой аккаунт"
+                            else
+                                "Превью 30 секунд — для полного трека войди в Deezer в настройках"
+                            SourceRow(
+                                title = "Оригинал Deezer",
+                                subtitle = dzSubtitle,
+                                checked = selected == YtmFallback.DZ_ORIGINAL_OVERRIDE,
+                            ) {
+                                YtmFallback.setOverride(track.id, YtmFallback.DZ_ORIGINAL_OVERRIDE)
+                                selected = YtmFallback.DZ_ORIGINAL_OVERRIDE
+                            }
+                        } else if (!io.github.audiz.fckcensor.YtmCatalog.isYtmTrackId(track.id)) {
+                            // У ytm:-трека «оригинала Яндекса» не существует — строка не нужна
+                            SourceRow(
+                                title = "Оригинал Яндекс Музыки",
+                                subtitle = "Играть оригинал для этого трека",
+                                checked = selected == YtmFallback.ORIGINAL_OVERRIDE,
+                            ) {
+                                YtmFallback.setOverride(track.id, YtmFallback.ORIGINAL_OVERRIDE)
+                                selected = YtmFallback.ORIGINAL_OVERRIDE
                             }
                         }
                     }
-                }
-                if (!isSearching && alternatives.isNullOrEmpty()) {
-                    TextButton(onClick = { searchAttempt++ }) {
-                        Text("Повторить поиск")
+
+
+                    if (artist.isNotEmpty() && io.github.audiz.getPlatform().name.startsWith("Android")) {
+                        androidx.compose.runtime.key(track.id) {
+                            ArtistReleases(track, artist, search, picker)
+                        }
+                    }
+                    recordings.forEach { row ->
+                        androidx.compose.runtime.key(row.key) {
+                            val duration = row.durationSec.takeIf { it > 0 }?.let {
+                                "${it / 60}:${(it % 60).toString().padStart(2, '0')}"
+                            }
+                            val details = listOfNotNull(row.source, duration, row.artist.takeIf { it.isNotBlank() }, row.detail)
+                            SourceRow(row.title, details.joinToString(" · "), checked = selected == row.key) {
+                                inspecting = row
+                            }
+                        }
+                    }
+                    if (pending.isNotEmpty()) {
+                        Text("Ищем в ${pending.joinToString()}", style = MaterialTheme.typography.bodySmall)
+                    }
+                    batches.filter { it.error != null && it.source !in pending }.forEach {
+                        Text("${it.source} · ${it.error}", style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error)
+                    }
+                    if (pending.isEmpty()) {
+                        if (recordings.isEmpty() && batches.any { it.error == null }) {
+                            Text("Других записей не найдено", style = MaterialTheme.typography.bodyMedium)
+                        }
+                        TextButton(onClick = { searchAttempt++ }) { Text("Повторить поиск") }
                     }
                 }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss, modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)) {
-                Text("Готово")
-            }
-        },
-    )
+        }
+    }
 }
 
 @Composable
@@ -212,4 +206,64 @@ private fun SourceRow(title: String, subtitle: String, checked: Boolean, onClick
             }
         }
     }
+}
+
+@Composable
+private fun VersionQualityDialog(
+    candidate: VersionRow,
+    search: VersionSearch,
+    currentAudio: String?,
+    currentKbps: Int?,
+    close: () -> Unit,
+    select: (YtmFallback.VersionAudio) -> Unit,
+) {
+    var audio by remember(candidate.key) { mutableStateOf<YtmFallback.VersionAudio?>(null) }
+    var checking by remember(candidate.key) { mutableStateOf(true) }
+    LaunchedEffect(candidate.key) {
+        try {
+            audio = search.inspect(candidate.key)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            audio = null
+        } finally {
+            checking = false
+        }
+    }
+    AlertDialog(
+        onDismissRequest = close,
+        title = { Text("Сравнить версии") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(candidate.title, style = MaterialTheme.typography.titleSmall, maxLines = 3)
+                Text(candidate.artist, style = MaterialTheme.typography.bodySmall, maxLines = 1)
+                currentAudio?.let { Text("Сейчас · $it") }
+                val result = audio
+                when {
+                    checking -> Text("Проверяем аудиодорожку…")
+                    result == null && DeezerClient.isDeezerTrackId(candidate.key) && !DeezerGateway.isLoggedIn ->
+                        Text("Для полной версии войдите в Deezer в настройках. Превью не заменит песню.")
+                    result == null -> Text("Не удалось получить аудио. Текущая версия сохранена.")
+                    else -> {
+                        val rate = result.kbps ?: if (candidate.durationSec > 0) {
+                            result.bytes?.let { (it * 8 / candidate.durationSec / 1000).toInt() }
+                        } else null
+                        val quality = when {
+                            rate == null -> "битрейт неизвестен"
+                            result.kbps == null -> "≈$rate кбит/с"
+                            else -> "$rate кбит/с"
+                        }
+                        Text("${candidate.source} · ${result.format} · $quality")
+                        if (rate != null && currentKbps != null && rate < currentKbps) {
+                            Text("У этой записи битрейт ниже.", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = audio != null, onClick = { audio?.let(select) }) { Text("Выбрать версию") }
+        },
+        dismissButton = { TextButton(onClick = close) { Text("Назад") } },
+    )
 }

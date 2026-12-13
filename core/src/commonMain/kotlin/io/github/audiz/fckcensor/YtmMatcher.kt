@@ -20,11 +20,24 @@ object YtmMatcher {
         val userAgent: String? = null,
     )
 
-    private val BAD_MARKERS = listOf(
-        "live", "acoustic", "unplugged", "karaoke", "cover", "remix", "remake",
-        "slowed", "speed up", "sped up", "reverb", "8d audio", "tik tok", "tiktok",
-        "на русском", "перевод", "концерт",
+    // Check edition labels before normalize() removes parentheses and brackets.
+    private val editionMarkers = listOf(
+        "live", "acoustic", "unplugged", "karaoke", "cover", "remix", "remake", "nightcore",
+        "slow", "slowed", "sloweddown", "speed up", "sped up", "spedup", "speedup", "speeded up",
+        "reverb", "reverbed", "8d", "tik tok", "tiktok", "на русском", "перевод",
+        "концерт", "замедл", "ускор", "кавер", "ремикс", "реверб",
     )
+    private val separator = Regex("""[^\p{L}\p{N}]+""")
+
+    private fun editions(raw: String): Set<String> {
+        val text = " " + raw.lowercase().replace('ё', 'е').replace(separator, " ") + " "
+        return editionMarkers.filterTo(mutableSetOf()) { marker ->
+            when (marker) {
+                "замедл", "ускор", "реверб" -> " $marker" in text
+                else -> " $marker " in text
+            }
+        }
+    }
     private val UNCENSORED_MARKERS = listOf(
         "explicit", "нецензурн", "uncensored",
         "без цензуры", "18+",
@@ -40,7 +53,7 @@ object YtmMatcher {
     fun isCensoredVersion(title: String): Boolean {
         val lower = title.lowercase()
         return Regex("\\([^)]*\\)|\\[[^]]*]").findAll(lower).any { m ->
-            CENSORED_VERSION_MARKERS.any { marker -> marker in m.value }
+            !hasUncensoredMarker(m.value) && CENSORED_VERSION_MARKERS.any { marker -> marker in m.value }
         }
     }
 
@@ -90,10 +103,11 @@ object YtmMatcher {
         strictOnly: Boolean = false,
         markedOnly: Boolean = false,
         markedLimitOverrideMs: Long? = null,
+        allowEdits: Boolean = false,
     ): List<Candidate> {
         val qTitle = normalize(title)
         if (qTitle.length < 3) return emptyList()
-        val qBad = BAD_MARKERS.any { it in qTitle }
+        val requestedEditions = editions(title)
         val baseLimit = if (strictOnly) 4_000L else 9_000L
         // Версии с маркером explicit/без цензуры допускаем с большим
         // расхождением длительности: такие загрузки часто с интро/аутро
@@ -105,8 +119,7 @@ object YtmMatcher {
         for (c in candidates) {
             val marked = hasUncensoredMarker(c.title)
             if (markedOnly && !marked) continue
-            val cRaw = normalize(c.title)
-            if (!qBad && BAD_MARKERS.any { it in cRaw }) continue
+            if (!allowEdits && !requestedEditions.containsAll(editions(c.title))) continue
             // Цензурные версии («(Clean)», «(Цензурная версия)») отбрасываем
             // всегда: сыграть цензуру с YouTube — то же, что оригинал Яндекса.
             if (isCensoredVersion(c.title)) continue

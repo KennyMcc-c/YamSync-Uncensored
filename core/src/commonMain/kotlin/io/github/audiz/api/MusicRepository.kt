@@ -139,6 +139,24 @@ class MusicRepository(
         quality: String = "1",
         customTimestamp: String? = null
     ): DownloadedTrackAudio {
+        io.github.audiz.fckcensor.YtmFallback.pinnedYandexId(trackId)?.let {
+            return mediaStreamClient.downloadTrackAudio(it, quality, customTimestamp)
+        }
+        val videoId = io.github.audiz.fckcensor.YtmCatalog.videoIdOf(trackId)
+        if (videoId != null && io.github.audiz.fckcensor.YtmFallback.getOverride(trackId) == null) {
+            io.github.audiz.fckcensor.YoutubeEngines.audioEngine?.let { engine ->
+                return io.github.audiz.fckcensor.YoutubeRecovery.attempt("Загрузка", { engine.download(videoId) }) {
+                    val stream = io.github.audiz.fckcensor.UncensorSources.builtInAudio(videoId)
+                        ?: error("Аудио недоступно через InnerTube")
+                    val size = stream.contentLength ?: mediaStreamClient.fetchContentSize(stream.url) ?: 0L
+                    check(size in 1L..(48L * 1024 * 1024)) { "Неизвестный размер или файл больше 48 МБ" }
+                    val meta = io.github.audiz.fckcensor.YtmFallback.directStreamMeta(stream, size)
+                    val bytes = fetchDecodedAudio(meta)
+                    check(bytes.size.toLong() == size) { "Не удалось загрузить трек целиком" }
+                    DownloadedTrackAudio(result = bytes, type = meta.codec, bitrate = meta.bitrate)
+                }
+            }
+        }
         // FckCensor: Deezer-треки (dz:), треки YouTube Music (ytm:) и треки с
         // выбранным источником качаем только из их источника — валидной
         // ссылки Яндекса у них нет. Дефолт: dz → Deezer, ytm → YouTube Music.
@@ -184,24 +202,7 @@ class MusicRepository(
                 "Трек скачивается с торрента"
             )
         }
-        return try {
-            mediaStreamClient.downloadTrackAudio(trackId, quality, customTimestamp)
-        } catch (e: io.github.audiz.fckcensor.UncensoredSourceUnavailableException) {
-            throw e
-        } catch (_: Exception) {
-            // Трек удалён из Яндекса — пробуем восстановить (FckCensor → YTM).
-            val ta = io.github.audiz.fckcensor.YtmFallback.titleAndArtistsOf(trackId)
-            val meta = io.github.audiz.fckcensor.DeletedTrackRestore
-                .findRestoreMeta(trackId, ta?.first, ta?.second) { url -> mediaStreamClient.fetchContentSize(url) }
-                ?: throw io.github.audiz.fckcensor.UncensoredSourceUnavailableException(
-                    "Трек удалён из Яндекс Музыки и не нашёлся в базах восстановления"
-                )
-            DownloadedTrackAudio(
-                result = fetchDecodedAudio(meta),
-                type = meta.codec,
-                bitrate = meta.bitrate,
-            )
-        }
+        return mediaStreamClient.downloadTrackAudio(trackId, quality, customTimestamp)
     }
 
     private suspend fun fetchReplacementAudio(
@@ -273,35 +274,29 @@ class MusicRepository(
     suspend fun downloadTrackAudioFromInfo(info: BatchTrackDownloadInfo): DownloadedTrackAudio =
         mediaStreamClient.downloadTrackAudioFromInfo(info)
 
-    /**
-     * Колбэк: отдали мету ЗАМЕНЫ (не Яндекса). Плеер по ней уточняет
-     * длительность аудио (у версий «без цензуры» она отличается от релизной).
-     */
+    /** Android reports the actual MediaDataSource, excluding preloads and background downloads. */
     @kotlin.concurrent.Volatile
-    var onReplacementStreamMeta: ((trackId: String, meta: TrackStreamMeta) -> Unit)? = null
+    var onPlaybackStreamMeta: ((trackId: String, meta: TrackStreamMeta) -> Unit)? = null
 
     suspend fun getTrackStreamMeta(
         trackId: String,
         quality: String = "1",
         customTimestamp: String? = null
     ): TrackStreamMeta {
+        io.github.audiz.fckcensor.YtmFallback.pinnedYandexId(trackId)?.let {
+            return mediaStreamClient.getTrackStreamMeta(it, quality, customTimestamp)
+        }
         // Ручной выбор пользователя важнее автоматической библиотеки подмен.
         // В обычном авто-режиме приоритет точных библиотек сохраняется.
         if (io.github.audiz.fckcensor.YtmFallback.getOverride(trackId) == null) {
             io.github.audiz.fckcensor.FckCensorSpoofer
                 .replacementStreamMeta(trackId) { url -> mediaStreamClient.fetchContentSize(url) }
-                ?.let {
-                    runCatching { onReplacementStreamMeta?.invoke(trackId, it) }
-                    return it
-                }
+                ?.let { return it }
         }
         // FckCensor: фолбэк на YouTube Music для цензурных треков вне списка
         io.github.audiz.fckcensor.YtmFallback
             .resolve(trackId) { url -> mediaStreamClient.fetchContentSize(url) }
-            ?.let {
-                runCatching { onReplacementStreamMeta?.invoke(trackId, it) }
-                return it
-            }
+            ?.let { return it }
         // FckCensor: при ручном выборе источника НЕ откатываемся на зацензуренный
         // оригинал — бросаем ошибку, плеер перезапросит свежую ссылку источника.
         if (io.github.audiz.fckcensor.YtmFallback.hasManualUncensorOverride(trackId)) {
@@ -338,21 +333,7 @@ class MusicRepository(
                 "Трек воспроизводится с торрента"
             )
         }
-        return try {
-            mediaStreamClient.getTrackStreamMeta(trackId, quality, customTimestamp)
-        } catch (e: io.github.audiz.fckcensor.UncensoredSourceUnavailableException) {
-            throw e
-        } catch (_: Exception) {
-            // Яндекс отдал ошибку (трек удалён/недоступен) — пробуем
-            // восстановить: точная база ym-liberty → YouTube Music.
-            val ta = io.github.audiz.fckcensor.YtmFallback.titleAndArtistsOf(trackId)
-            io.github.audiz.fckcensor.DeletedTrackRestore
-                .findRestoreMeta(trackId, ta?.first, ta?.second) { url -> mediaStreamClient.fetchContentSize(url) }
-                ?.also { runCatching { onReplacementStreamMeta?.invoke(trackId, it) } }
-                ?: throw io.github.audiz.fckcensor.UncensoredSourceUnavailableException(
-                    "Трек удалён из Яндекс Музыки и не нашёлся в базах восстановления"
-                )
-        }
+        return mediaStreamClient.getTrackStreamMeta(trackId, quality, customTimestamp)
     }
 
     /**

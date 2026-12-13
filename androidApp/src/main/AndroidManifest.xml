@@ -1,8 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
-    <!-- jlibtorrent декларирует minSdk 26, но на 24–25 работает (native libtorrent) — не даём мерджеру поднять minSdk приложения -->
-    <uses-sdk tools:overrideLibrary="com.frostwire.jlibtorrent" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -21,7 +19,7 @@
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <application
 
-            android:allowBackup="true"
+            android:allowBackup="false"
             android:label="YamSync"
             android:icon="@mipmap/ic_launcher"
             android:roundIcon="@mipmap/ic_launcher_round"

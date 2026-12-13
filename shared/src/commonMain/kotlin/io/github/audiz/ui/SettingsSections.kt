@@ -2,6 +2,8 @@
 
 package io.github.audiz.ui
 
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -64,7 +66,9 @@ internal enum class SettingsBlock {
     Logs,
     AiFilter,
     FckCensor,
-    Accounts;
+    Youtube,
+    Deezer,
+    RuTracker;
 
     @Composable
     fun Content(state: SettingsState, actions: SettingsActions) {
@@ -92,7 +96,12 @@ internal enum class SettingsBlock {
             Logs -> LogsSettings(state, actions)
             AiFilter -> AiFilterSettings(state, actions)
             FckCensor -> FckCensorSettings(state, actions)
-            Accounts -> AccountsSettings()
+            Youtube -> {
+                YoutubeEngineSettings()
+                YtmAccountBlock()
+            }
+            Deezer -> DeezerAccountBlock()
+            RuTracker -> RuTrackerAccountBlock(actions.onRuTrackerReady)
         }
     }
 }
@@ -496,88 +505,76 @@ private fun InterfaceModeSettings(state: SettingsState, actions: SettingsActions
 
 @Composable
 private fun DownloadFolderSettings(state: SettingsState, actions: SettingsActions) {
-    Text(
-        text = "Папка загрузки",
-        style = MaterialTheme.typography.labelLarge
-    )
-    Spacer(modifier = Modifier.height(4.dp))
+    val scope = rememberCoroutineScope()
+    var pathInput by remember(state.musicStoragePath) { mutableStateOf(state.musicStoragePath) }
+    var checking by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf(false) }
+    var saved by remember { mutableStateOf(false) }
 
-    var pathInput by remember(state.musicStoragePath) {
-        mutableStateOf(state.musicStoragePath)
+    fun selectFolder(path: String) {
+        if (checking) return
+        val candidate = path.trim()
+        pathInput = candidate
+        checking = true
+        saved = false
+        error = false
+        scope.launch {
+            try {
+                if (withContext(io.github.audiz.DispatcherIO) { io.github.audiz.canWriteMusicFolder(candidate) }) {
+                    actions.onSaveMusicPath(candidate)
+                    saved = true
+                } else {
+                    error = true
+                }
+            } finally {
+                checking = false
+            }
+        }
     }
-    var pathSaved by remember { mutableStateOf(false) }
 
     OutlinedTextField(
         value = pathInput,
-        onValueChange = { pathInput = it; pathSaved = false },
-        label = { Text("Путь") },
+        onValueChange = {
+            pathInput = it
+            error = false
+            saved = false
+        },
+        enabled = !checking,
+        isError = error,
+        label = { Text("Папка загрузки") },
         singleLine = true,
-        trailingIcon = if (isPlatformPickerSupported) {
-            {
-                IconButton(
-                    onClick = {
-                        launchDirectoryPicker { picked ->
-                            if (!picked.isNullOrBlank()) {
-                                pathInput = picked
-                                actions.onSaveMusicPath(picked)
-                                pathSaved = true
-                            }
-                        }
-                    },
-                    modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)
-                ) {
-                    Icon(Icons.Filled.FolderOpen, contentDescription = "Выбрать папку")
-                }
-            }
-        } else null,
-        modifier = Modifier.fillMaxWidth()
-    )
-    Spacer(modifier = Modifier.height(4.dp))
-    FlowRow(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
+    )
+    Spacer(Modifier.height(6.dp))
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         if (isPlatformPickerSupported) {
             OutlinedButton(
+                enabled = !checking,
                 onClick = {
-                    launchDirectoryPicker { picked ->
-                        if (!picked.isNullOrBlank()) {
-                            pathInput = picked
-                            actions.onSaveMusicPath(picked)
-                            pathSaved = true
-                        }
-                    }
+                    launchDirectoryPicker { picked -> if (!picked.isNullOrBlank()) selectFolder(picked) }
                 },
-                modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)
             ) {
                 Icon(Icons.Filled.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("Обзор...", maxLines = 1, softWrap = false)
+                Spacer(Modifier.width(6.dp))
+                Text("Обзор…")
             }
         }
-        Button(
-            onClick = {
-                actions.onSaveMusicPath(pathInput)
-                pathSaved = true
-            },
-            enabled = pathInput.isNotBlank() && pathInput != state.musicStoragePath,
-            modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)
-        ) {
-            Icon(Icons.Filled.Save, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(modifier = Modifier.width(6.dp))
-            Text("Сохранить путь", maxLines = 1, softWrap = false)
-        }
-        if (pathSaved) {
-            Text(
-                text = "✅ Сохранено!",
-                color = MaterialTheme.colorScheme.primary,
-                style = MaterialTheme.typography.bodySmall,
-                maxLines = 1,
-                softWrap = false
-            )
+        if (pathInput.trim() != state.musicStoragePath && pathInput.isNotBlank()) {
+            Button(onClick = { selectFolder(pathInput) }, enabled = !checking) {
+                Text("Сохранить путь")
+            }
         }
     }
+    Text(
+        when {
+            checking -> "Проверяем запись…"
+            error -> "Нет доступа для записи. Выберите существующую папку внутри Music. Текущая папка — ${state.musicStoragePath}"
+            saved -> "Папка сохранена. Старые файлы останутся на месте."
+            else -> "Музыка попадёт в HQ или LQ, файлы раздач — в Torrent. Смена папки не переносит старые файлы."
+        },
+        style = MaterialTheme.typography.bodySmall,
+        color = if (error) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+    )
 }
 
 @Composable
@@ -585,19 +582,19 @@ private fun YandexAccountSettings(state: SettingsState, actions: SettingsActions
     val uriHandler = LocalUriHandler.current
 
     Text(
-        text = "Авторизация в Яндекс Музыке (OAuth)",
+        text = "Вход в Яндекс Музыку",
         style = MaterialTheme.typography.labelLarge
     )
     Spacer(modifier = Modifier.height(4.dp))
     Text(
-        text = "1. Нажмите кнопку, чтобы открыть страницу авторизации в Яндекс в браузере.\n2. После подтверждения доступа скопируйте ссылку из адресной строки (или access_token) и вставьте ниже:",
+        text = "После входа в браузере скопируйте ссылку из адресной строки и вставьте её сюда. Не передавайте ссылку другим людям.",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant
     )
     Spacer(modifier = Modifier.height(6.dp))
 
     var tokenInput by remember(state.currentAccessToken) {
-        mutableStateOf(state.currentAccessToken)
+        mutableStateOf("")
     }
 
     Row(
@@ -608,7 +605,7 @@ private fun YandexAccountSettings(state: SettingsState, actions: SettingsActions
             onClick = { uriHandler.openUri(YandexCookieService.OAUTH_AUTH_URL) },
             modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)
         ) {
-            Text("🌐 1. Получить токен в браузере")
+            Text(if (state.currentAccessToken.isBlank()) "Войти в браузере" else "Сменить аккаунт в браузере")
         }
     }
 
@@ -620,10 +617,9 @@ private fun YandexAccountSettings(state: SettingsState, actions: SettingsActions
             tokenInput = it
             actions.onClearAuthStatus()
         },
-        label = { Text("OAuth access_token или ссылка из адресной строки") },
-        placeholder = { Text("https://music.yandex.ru/#access_token=AQAAAA... или AQAAAA...") },
-        singleLine = false,
-        maxLines = 3,
+        label = { Text("Ссылка после входа или токен") },
+        singleLine = true,
+        visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
         modifier = Modifier.fillMaxWidth()
     )
 
@@ -638,14 +634,14 @@ private fun YandexAccountSettings(state: SettingsState, actions: SettingsActions
             onClick = {
                 actions.onSaveToken(tokenInput) { success ->
                     if (success) {
-                        tokenInput = state.currentAccessToken
+                        tokenInput = ""
                     }
                 }
             },
             enabled = tokenInput.isNotBlank(),
             modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)
         ) {
-            Text("💾 2. Сохранить токен", maxLines = 1, softWrap = false)
+            Text("Подключить аккаунт", maxLines = 1, softWrap = false)
         }
 
         if (state.authStatusMessage != null) {
@@ -888,7 +884,7 @@ private fun StorageSettings(state: SettingsState, actions: SettingsActions) {
             onDismissRequest = { showDeleteAllConfirmation = false },
             title = { Text("Удаление всей музыки") },
             text = {
-                Text("Вы действительно хотите удалить все скачанные аудиофайлы из папки хранения музыки? Это действие нельзя отменить.")
+                Text("Будут удалены все аудиофайлы в папке загрузок и её подпапках, включая добавленные вручную. Отменить удаление нельзя.")
             },
             confirmButton = {
                 Button(
@@ -926,7 +922,7 @@ private fun SupportSettings(actions: SettingsActions) {
         )
         Spacer(modifier = Modifier.height(2.dp))
         Text(
-            text = "Звезда на GitHub помогает развитию YamSync",
+            text = "Поддержать исходный проект YamSync на GitHub",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )

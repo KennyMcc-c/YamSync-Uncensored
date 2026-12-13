@@ -246,6 +246,10 @@ class PlaybackManager(
         private set
     var positionMs by mutableStateOf(0L)
         private set
+    var bitrateEstimated by mutableStateOf(false)
+        private set
+    var playbackSource by mutableStateOf<String?>(null)
+        private set
     var bitrate by mutableStateOf<Int?>(null)
         private set
     var coverUri by mutableStateOf<String?>(null)
@@ -253,8 +257,10 @@ class PlaybackManager(
     var volume by mutableStateOf(loadAppConfig(AppConfigKeys.PLAYER_VOLUME)?.toFloatOrNull() ?: 1f)
         private set
 
-    // 📻 Плавный переход между треками (Кроссфейд в секундах, 0 = Выкл / Умный стык)
-    var crossfadeSeconds by mutableStateOf(loadAppConfig(AppConfigKeys.PLAYER_CROSSFADE_SECONDS)?.toIntOrNull() ?: 3)
+    private val androidPlayer = io.github.audiz.getPlatform().name.startsWith("Android")
+    var crossfadeSeconds by mutableStateOf(
+        loadAppConfig(AppConfigKeys.PLAYER_CROSSFADE_SECONDS)?.toIntOrNull() ?: if (androidPlayer) 0 else 3
+    )
 
     val isShuffleEnabled: Boolean get() = queueManager.isShuffleEnabled
 
@@ -413,8 +419,6 @@ class PlaybackManager(
             io.github.audiz.DeezerLikesStore.init()
             // Каталог YouTube Music: локальные лайки по тем же правилам
             io.github.audiz.YtmLikesStore.init()
-            // Лайки «Торрент»: треки/исполнители/альбомы, воспроизведённые с торрента
-            io.github.audiz.TorrentLikesStore.init()
             // YouTube Music: cookie аккаунта Google (SAPISID) для авторизованных
             // запросов Innertube. Без cookie — анонимный режим.
             io.github.audiz.fckcensor.YtmCatalog.cookieProvider = {
@@ -487,25 +491,21 @@ class PlaybackManager(
             println("PlaybackManager: Ошибка инициализации FckCensor: ${e.message}")
         }
 
-        // FckCensor: у версий «без цензуры» с YouTube длительность часто
-        // отличается от релизной (интро/аутро заливки). По факту меты замены
-        // уточняем длительность, чтобы авто-завершение/кроссфейд/«тихий хвост»
-        // не обрывали трек раньше реального конца аудио.
-        try {
-            repository.onReplacementStreamMeta = { metaTrackId, meta ->
-                if (metaTrackId == trackId) {
-                    val br = meta.bitrate
-                    if (br != null && br > 0 && meta.totalSizeBytes > 0L) {
-                        val estimatedMs = meta.totalSizeBytes * 8L * 1000L / br
-                        if (estimatedMs > durationMs + 1500L) {
-                            println("PlaybackManager: ⏱ Длительность замены уточнена: $durationMs → $estimatedMs мс (${meta.totalSizeBytes} байт @ ${br}бит/с)")
-                            durationMs = estimatedMs
-                        }
-                    }
+        repository.onPlaybackStreamMeta = { id, meta ->
+            if (id == trackId) {
+                val source = meta.sourceId.orEmpty()
+                currentPlayingSizeBytes = meta.totalSizeBytes.takeIf { it > 0L }
+                bitrate = meta.bitrate?.takeIf { it > 0 }
+                bitrateEstimated = false
+                playbackSource = when {
+                    source.startsWith("ym-liberty:") -> "YM Liberty"
+                    source.startsWith("fck:") -> "FckCensor"
+                    io.github.audiz.fckcensor.DeezerClient.isDeezerTrackId(id) -> "Deezer"
+                    io.github.audiz.fckcensor.YtmCatalog.isYtmTrackId(id) ||
+                        io.github.audiz.fckcensor.YtmFallback.hasManualUncensorOverride(id) -> "YouTube"
+                    else -> "Яндекс"
                 }
             }
-        } catch (e: Throwable) {
-            println("PlaybackManager: Ошибка подписки на мету замены: ${e.message}")
         }
 
         // FckCensor: смена источника (трек/альбом/исполнитель) перезапускает
@@ -519,7 +519,8 @@ class PlaybackManager(
                 if (current != null && title.isNotBlank() &&
                     io.github.audiz.fckcensor.YtmFallback.scopeAffects(changedKey, current)
                 ) {
-                    io.github.audiz.fckcensor.YtmFallback.invalidate(current)
+                    preloader.clearAudio()
+                    io.github.audiz.fckcensor.YtmFallback.invalidate(current, keepVideo = value)
                     playTrack(
                         targetTrackId = current,
                         targetTrackTitle = title,
@@ -574,23 +575,13 @@ class PlaybackManager(
         val manual = isForeignCatalog || runCatching {
             io.github.audiz.fckcensor.YtmFallback.hasManualUncensorOverride(id)
         }.getOrDefault(false)
-        // Заведомо цензурный трек: оригинал Яндекса — это и есть цензура,
-        // откатываться на него нельзя (как и при ручном выборе источника).
-        val knownCensored = runCatching {
-            io.github.audiz.fckcensor.YtmFallback.isKnownCensoredTrack(id)
-        }.getOrDefault(false)
-        val strictNoOriginal = manual || knownCensored
+        val strictNoOriginal = manual
         val attempts = replacementRetryAttempts[id] ?: 0
         val maxAttempts = if (strictNoOriginal) maxManualSourceRetries else maxAutoReresolveRetries
 
         if (attempts < maxAttempts) {
             replacementRetryAttempts[id] = attempts + 1
-            // Отмечаем умерший источник ДО инвалидации кэша: noteSourceFailure
-            // читает sourceId из закэшированной меты, а перерезолв исключит
-            // этот videoId из выдачи — иначе выбирался бы ТОТ ЖЕ мёртвый
-            // источник и трек падал снова на той же ссылке.
             val resumePositionMs = (resumePositionOverrideMs ?: positionMs).coerceAtLeast(0L)
-            io.github.audiz.fckcensor.YtmFallback.noteSourceFailure(id)
             io.github.audiz.fckcensor.YtmFallback.invalidate(id)
             io.github.audiz.util.AppLogger.d(
                 "PlaybackManager",
@@ -617,8 +608,7 @@ class PlaybackManager(
             return true
         }
 
-        // Агрессивная подмена НЕцензурного трека после неудачного свежего
-        // резолва — один раз оригинал Яндекса (он не цензурный, это безопасно).
+        // A missing community recording may fall back to Yandex. A manual selection never changes.
         replacementRetryAttempts.remove(id)
         io.github.audiz.fckcensor.YtmFallback.bypassOnce(id)
         io.github.audiz.fckcensor.FckCensorSpoofer.bypassOnce(id)
@@ -700,6 +690,8 @@ class PlaybackManager(
         trackTitle = ""
         artistName = ""
         bitrate = null
+        bitrateEstimated = false
+        playbackSource = null
         currentPlayingFilePath = null
         currentPlayingSizeBytes = null
         isCurrentTrackHQ = false
@@ -926,10 +918,13 @@ class PlaybackManager(
                 val resolvedAlbumId = targetAlbumId ?: findTrackInfo(targetTrackId)?.albums?.firstOrNull()?.id
 
                 val preloaded = preloadedAudio
+                bitrate = null
+                bitrateEstimated = false
+                playbackSource = null
                 val existingFilePath = withContext(DispatcherIO) {
                     preloaded?.filePath?.takeIf {
                         preloaded.trackId == targetTrackId && preloaded.quality == selectedQuality && localFileExists(it)
-                    } ?: localTrackResolver.findLocalTrackFile(targetTrackId, cleanArtist, cleanTitle, selectedQuality)
+                    } ?: localTrackResolver.findLocalTrackFile(targetTrackId, cleanArtist, cleanTitle, selectedQuality, findTrackInfo(targetTrackId)?.version)
                 }
 
                 if (existingFilePath != null) {
@@ -951,7 +946,8 @@ class PlaybackManager(
                     if (durationMs <= 0L) {
                         val playerDur = audioPlayer.getDurationMs()
                         if (playerDur > 0L) {
-                            durationMs = playerDur
+                    currentPlayingFilePath = existingFilePath
+                    playbackSource = "На диске"
                         } else {
                             try {
                                 val localInfo = withContext(DispatcherIO) {
@@ -1007,7 +1003,6 @@ class PlaybackManager(
                     val knownDuration = findTrackInfo(targetTrackId)?.durationMs?.takeIf { it > 0 } ?: 0L
                     positionMs = resumePositionMs.coerceAtLeast(0L)
                     durationMs = knownDuration
-                    bitrate = DownloadedAudioWriter.defaultBitrate(selectedQuality)
                     isCurrentTrackHQ = (selectedQuality == "2")
                     currentPlayingFilePath = null
                     currentPlayingSizeBytes = null
@@ -1064,16 +1059,9 @@ class PlaybackManager(
 
                 if (isRecordToDisk() && musicStoragePath.isNotBlank()) {
                     val savedPath = audioWriter.save(targetTrackId, cleanTitle, cleanArtist, selectedQuality, audioData, coverUri)
-                    localTrackResolver.invalidateCache()
                     onTrackSavedToDisk?.invoke()
-                    val resolvedFile = localTrackResolver.findLocalTrackFile(
-                        trackId = targetTrackId,
-                        artist = cleanArtist,
-                        title = cleanTitle,
-                        selectedQuality = selectedQuality
-                    ) ?: savedPath
-                    currentPlayingFilePath = resolvedFile
-                    audioPlayer.playFromFile(resolvedFile, effectiveCrossfade)
+                    currentPlayingFilePath = savedPath
+                    audioPlayer.playFromFile(savedPath, effectiveCrossfade)
                 } else {
                     println("💾 Record to disk выключен: воспроизводим трек без сохранения в библиотеку")
                     currentPlayingFilePath = null
@@ -1147,7 +1135,8 @@ class PlaybackManager(
                     trackId = targetTrackId,
                     artist = cleanArtist,
                     title = cleanTitle,
-                    selectedQuality = "1"
+                    selectedQuality = "1",
+                    version = findTrackInfo(targetTrackId)?.version,
                 )
                 val knownDuration = findTrackInfo(targetTrackId)?.durationMs?.takeIf { it > 0 } ?: 0L
 
@@ -1163,7 +1152,9 @@ class PlaybackManager(
                     positionMs = 0L
                     durationMs = knownDuration
                     currentPlayingSizeBytes = getFileSize(existingFilePath).takeIf { it > 0 }
-                    bitrate = DownloadedAudioWriter.bitrateFromSize(currentPlayingSizeBytes, durationMs) ?: 192
+                    bitrate = null
+                    bitrateEstimated = false
+                    playbackSource = "На диске"
                     audioPlayer.playFromFile(existingFilePath)
                     isPlaying = true
                     isPaused = false
@@ -1179,7 +1170,9 @@ class PlaybackManager(
                     artistName = cleanArtist
                     positionMs = 0L
                     durationMs = knownDuration
-                    bitrate = 192
+                    bitrate = null
+                    bitrateEstimated = false
+                    playbackSource = null
                     isCurrentTrackHQ = false
                     currentPlayingFilePath = null
                     currentPlayingSizeBytes = null
@@ -1231,14 +1224,8 @@ class PlaybackManager(
                 if (isRecordToDisk() && musicStoragePath.isNotBlank()) {
                     val savedPath = audioWriter.save(targetTrackId, cleanTitle, cleanArtist, "1", audioData, coverUri)
                     onTrackSavedToDisk?.invoke()
-                    val resolvedFile = localTrackResolver.findLocalTrackFile(
-                        trackId = targetTrackId,
-                        artist = cleanArtist,
-                        title = cleanTitle,
-                        selectedQuality = "1"
-                    ) ?: savedPath
-                    currentPlayingFilePath = resolvedFile
-                    audioPlayer.playFromFile(resolvedFile)
+                    currentPlayingFilePath = savedPath
+                    audioPlayer.playFromFile(savedPath)
                 } else {
                     currentPlayingFilePath = null
                     audioPlayer.playFromBytes(audioData.result)
@@ -1332,17 +1319,11 @@ class PlaybackManager(
                     val totalDur = if (durationMs > 0) durationMs else audioDur
                     val playedSinceStartMs = currentTimeMillis() - trackStartSystemTime
 
-                    if ((bitrate == null || bitrate == 0) && durationMs > 0) {
-                        val sizeBytes = currentPlayingSizeBytes
-                            ?: currentPlayingFilePath?.let { getFileSize(it) }?.takeIf { it > 0 }
-                        if (sizeBytes != null && sizeBytes > 0) {
-                            val calculated = ((sizeBytes * 8) / durationMs).toInt()
-                            if (calculated > 0) {
-                                bitrate = calculated
-                            }
-                        }
-                        if (bitrate == null || bitrate == 0) {
-                            bitrate = if (isCurrentTrackHQ) 320 else 192
+                    if ((bitrate == null || bitrateEstimated) && audioDur > 0) {
+                        val average = DownloadedAudioWriter.bitrateFromSize(currentPlayingSizeBytes, audioDur)
+                        if (average != null) {
+                            bitrate = average
+                            bitrateEstimated = true
                         }
                     }
 
@@ -1352,7 +1333,7 @@ class PlaybackManager(
                     val isNextLocal = isNextTrackLocal()
                     val isNextPreloaded = isNextTrackPreloaded()
 
-                    val leadHeadroomMs = transitionLead.leadMs(
+                    val leadHeadroomMs = if (androidPlayer) 0L else transitionLead.leadMs(
                         hasCrossfade = crossfadeMs > 0L,
                         isNextLocal = isNextLocal,
                         isNextPreloaded = isNextPreloaded
@@ -1365,12 +1346,11 @@ class PlaybackManager(
                     audioPlayer.updateNearEndThreshold(triggerThresholdMs, totalDur)
 
                     // Обнаружение тишины в хвосте трека (активно как при радио-кроссфейде, так и без него)
-                    val isSilenceAtTail = io.github.audiz.dsp.AudioVisualizer.isSilenceDetectedInTail(positionMs, totalDur)
-                    val isNearTrackEnd = if (crossfadeMs > 0L) {
-                        positionMs >= (totalDur - triggerThresholdMs)
-                    } else {
-                        false
-                    }
+                    val isSilenceAtTail = !androidPlayer && crossfadeMs > 0L &&
+                        io.github.audiz.dsp.AudioVisualizer.isSilenceDetectedInTail(positionMs, totalDur)
+                    val isNearTrackEnd = if (androidPlayer) {
+                        withinFadeWindow(positionMs, audioDur, effectiveCrossfadeMs)
+                    } else crossfadeMs > 0L && positionMs >= totalDur - triggerThresholdMs
 
                     if (!hasTriggeredAutoAdvance && !isSeeking && totalDur > 6000L && playedSinceStartMs > 3000L && (isNearTrackEnd || isSilenceAtTail)) {
                         hasTriggeredAutoAdvance = true
@@ -1404,7 +1384,9 @@ class PlaybackManager(
                     val currentPos = audioPlayer.getCurrentPositionMs()
                     val totalDur = if (durationMs > 0) durationMs else audioPlayer.getDurationMs()
                     val nearEndThreshold = if (crossfadeSeconds > 0) ((crossfadeSeconds * 1000L) + 3000L).coerceAtMost((totalDur * 0.45f).toLong()) else 3500L
-                    val isNearEnd = totalDur > 0 && (currentPos >= (totalDur - nearEndThreshold) || (totalDur > 10000L && currentPos >= totalDur * 0.95f))
+                    // Android reports completion separately. A temporary stall even at 95% is not EOF.
+                    val isNearEnd = !androidPlayer && totalDur > 0L &&
+                        (currentPos >= totalDur - nearEndThreshold || (totalDur > 10_000L && currentPos >= totalDur * 0.95f))
 
                     val timeSinceStart = currentTimeMillis() - trackStartSystemTime
                     if (isNearEnd && timeSinceStart > 3000L) {
@@ -1454,7 +1436,6 @@ class PlaybackManager(
                 // из закэшированной меты и упадёт повторно.
                 runCatching {
                     if (io.github.audiz.fckcensor.YtmFallback.isReplaced(currentId)) {
-                        io.github.audiz.fckcensor.YtmFallback.noteSourceFailure(currentId)
                         io.github.audiz.fckcensor.YtmFallback.invalidate(currentId)
                     }
                 }
@@ -1714,7 +1695,9 @@ class PlaybackManager(
         positionMs = startPositionMs.coerceAtLeast(0L)
         durationMs = findTrackInfo(forTrackId)?.durationMs?.takeIf { it > 0 } ?: 0L
         currentPlayingSizeBytes = audio.result.size.toLong()
-        bitrate = DownloadedAudioWriter.resolveBitrate(audio, durationMs) ?: DownloadedAudioWriter.defaultBitrate(quality)
+        bitrate = DownloadedAudioWriter.resolveBitrate(audio, 0)
+        bitrateEstimated = false
+        playbackSource = null
         isCurrentTrackHQ = (quality == "2")
     }
 
@@ -1742,3 +1725,6 @@ class PlaybackManager(
         LocalStreamProxy.stop()
     }
 }
+
+internal fun withinFadeWindow(positionMs: Long, actualDurationMs: Long, fadeMs: Long): Boolean =
+    fadeMs > 0 && actualDurationMs > 0 && positionMs in (actualDurationMs - fadeMs) until actualDurationMs
