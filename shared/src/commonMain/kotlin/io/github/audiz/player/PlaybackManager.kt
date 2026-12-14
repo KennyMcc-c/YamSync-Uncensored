@@ -485,8 +485,10 @@ class PlaybackManager(
                 )
                 t.accessToken
             }
-            // Починка записей, сохранённых с пустыми метаданными (баг v1.6.4–1.6.5)
-            scope.launch { runCatching { io.github.audiz.DeezerLikesStore.repairBlankMetadata() } }
+            // Восстановление карточек внешних лайков по их стабильным ID.
+            // Исправляются и пустые, и непустые чужие метаданные старых версий.
+            scope.launch { runCatching { io.github.audiz.DeezerLikesStore.repairTrackMetadata() } }
+            scope.launch { runCatching { io.github.audiz.YtmLikesStore.repairTrackMetadata() } }
             // Починка исполнителей, сохранённых без обложки (баг v1.6.6 и раньше)
             scope.launch { runCatching { io.github.audiz.DeezerLikesStore.repairBlankArtistPictures() } }
             // Персистентный кэш резолва источников: повторный запуск трека
