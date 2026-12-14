@@ -699,6 +699,45 @@ object YtmCatalog {
         return YtmArtist(browseId = browseId, name = n, pictureUrl = thumb)
     }
 
+    /**
+     * Свежие метаданные ровно для указанного videoId. Нужны локальным лайкам:
+     * player.videoDetails доступны даже тогда, когда выдача поиска не содержит
+     * пользовательскую загрузку. Аудиопоток здесь не запрашивается и не меняется.
+     */
+    suspend fun getTrack(videoId: String): YtmTrack? {
+        if (!Regex("[A-Za-z0-9_-]{11}").matches(videoId)) return null
+        for (ctx in CATALOG_CLIENTS) {
+            val body = buildJsonObject {
+                put("context", buildJsonObject { put("client", clientBody(ctx)) })
+                put("videoId", videoId)
+                put("contentCheckOk", true)
+                put("racyCheckOk", true)
+            }.toString()
+            val host = if (ctx == ANDROID_MUSIC || ctx == WEB_REMIX) INNERTUBE_HOST else PLAYER_HOST
+            val response = withTimeoutOrNull(4_500) {
+                post("$host/player?key=$INNERTUBE_KEY&prettyPrint=false", body, ctx)
+            } ?: continue
+            val root = runCatching { json.parseToJsonElement(response).jsonObject }.getOrNull() ?: continue
+            val details = root["videoDetails"]?.jsonObject ?: continue
+            if (details["videoId"]?.jsonPrimitive?.content != videoId) continue
+            val title = details["title"]?.jsonPrimitive?.content?.trim().orEmpty()
+            val artist = details["author"]?.jsonPrimitive?.content?.trim().orEmpty()
+            if (title.isEmpty() || artist.isEmpty()) continue
+            val cover = details["thumbnail"]?.jsonObject?.get("thumbnails")?.jsonArray
+                ?.lastOrNull()?.jsonObject?.get("url")?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+            return YtmTrack(
+                videoId = videoId,
+                title = title,
+                artistName = artist,
+                artistBrowseId = details["channelId"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() },
+                durationSec = details["lengthSeconds"]?.jsonPrimitive?.longOrNull ?: 0L,
+                coverUrl = cover,
+                albumTitle = null,
+            )
+        }
+        return null
+    }
+
     // ---- прямой поток ----
 
     /**
