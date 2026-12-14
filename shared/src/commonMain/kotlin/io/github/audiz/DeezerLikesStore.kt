@@ -2,6 +2,7 @@ package io.github.audiz
 
 import androidx.compose.runtime.mutableStateListOf
 import io.github.audiz.fckcensor.DeezerClient
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -51,6 +52,11 @@ object DeezerLikesStore {
     @kotlin.concurrent.Volatile
     private var initialized = false
 
+    private const val CURRENT_TRACK_METADATA_VERSION = 2
+
+    @kotlin.concurrent.Volatile
+    private var trackMetadataVersion = CURRENT_TRACK_METADATA_VERSION
+
     /** Поднять сохранённые лайки при старте приложения (один раз). */
     fun init() {
         if (initialized) return
@@ -58,6 +64,7 @@ object DeezerLikesStore {
         try {
             val raw = loadAppConfig(AppConfigKeys.DZ_LIKES) ?: return
             val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return
+            trackMetadataVersion = root["trackMetadataVersion"]?.jsonPrimitive?.content?.toIntOrNull() ?: 0
             tracks.addAll(root["tracks"].readList { o ->
                 val id = o["id"]?.jsonPrimitive?.longOrNull ?: return@readList null
                 DzTrack(
@@ -117,26 +124,43 @@ object DeezerLikesStore {
     }
 
     /**
-     * Починка записей, сохранённых с пустыми метаданными (баг лайка из
-     * плеера в v1.6.4–1.6.5: брались поля только Волны → «Без названия»).
-     * Подтягивает карточки из Deezer API и обновляет хранилище.
+     * Однократно обновляет карточки старых лайков по стабильному Deezer ID.
+     * Исправляет не только пустые, но и непустые чужие поля, оставленные багом
+     * с currentWaveTrack. Лайки и их порядок не меняются. Если сеть недоступна,
+     * версия не повышается и оставшиеся записи будут запрошены при следующем запуске.
      */
-    suspend fun repairBlankMetadata() {
-        val brokenIdx = tracks.indexOfFirst { it.title.isBlank() }
-        if (brokenIdx < 0) return
+    suspend fun repairTrackMetadata() {
+        if (trackMetadataVersion >= CURRENT_TRACK_METADATA_VERSION) return
+        val snapshot = tracks.toList()
+        val repairedIds = mutableSetOf<Long>()
         var changed = false
-        for (i in tracks.indices) {
-            val t = tracks[i]
-            if (t.title.isNotBlank()) continue
-            val fresh = runCatching { DeezerClient.getTrack(t.id) }.getOrNull() ?: continue
-            tracks[i] = t.copy(
+        for (saved in snapshot) {
+            val fresh = try {
+                DeezerClient.getTrack(saved.id)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                null
+            } ?: continue
+            repairedIds += saved.id
+            val index = tracks.indexOfFirst { it.id == saved.id }
+            // Пользователь мог снять лайк во время сетевого запроса: не воскрешаем его.
+            if (index < 0) continue
+            val repaired = tracks[index].copy(
                 title = fresh.title,
                 artist = fresh.artistName,
-                durationMs = fresh.durationSec * 1000,
-                coverUrl = fresh.coverUrl ?: t.coverUrl,
-                albumTitle = fresh.albumTitle ?: t.albumTitle,
+                durationMs = fresh.durationSec * 1000L,
+                coverUrl = fresh.coverUrl,
+                albumTitle = fresh.albumTitle,
             )
-            changed = true
+            if (repaired != tracks[index]) {
+                tracks[index] = repaired
+                changed = true
+            }
+        }
+        if (tracks.all { it.id in repairedIds }) {
+            changed = changed || trackMetadataVersion != CURRENT_TRACK_METADATA_VERSION
+            trackMetadataVersion = CURRENT_TRACK_METADATA_VERSION
         }
         if (changed) persist()
     }
@@ -217,6 +241,7 @@ object DeezerLikesStore {
         try {
             val root = JsonObject(
                 mapOf(
+                    "trackMetadataVersion" to JsonPrimitive(trackMetadataVersion),
                     "tracks" to JsonArray(tracks.map { t ->
                         JsonObject(
                             mapOf(
