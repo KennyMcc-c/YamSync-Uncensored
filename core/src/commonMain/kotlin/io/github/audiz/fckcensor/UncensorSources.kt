@@ -207,7 +207,7 @@ object UncensorSources {
 
     /** Рефреш списка Invidious при старте плеера и далее раз в сутки. */
     fun startListRefresh(scope: CoroutineScope) {
-        if (YoutubeEngines.installed != null || listRefreshStarted) return
+        if (listRefreshStarted) return
         listRefreshStarted = true
         scope.launch {
             while (true) {
@@ -731,15 +731,23 @@ object UncensorSources {
     suspend fun streamAny(videoId: String, interactive: Boolean = false): AudioStream? {
         if (YoutubeEngines.installed != null) {
             if (videoId.startsWith("ia:")) return withTimeoutOrNull(8_000) { streamArchive(videoId) }
-            // Exactly one engine per request. The alternative is a manual setting.
             return try {
                 val engine = YoutubeEngines.audioEngine
                 when {
-                    engine == null -> withTimeoutOrNull(12_000) { builtInAudio(videoId) }
+                    engine == null -> fallbackAudio(videoId)
                     interactive -> YoutubeRecovery.attempt("Воспроизведение", { engine.stream(videoId) }) {
-                        builtInAudio(videoId) ?: throw YoutubeFailure("fallback", "Аудио недоступно через InnerTube")
+                        fallbackAudio(videoId, timeoutMs = 8_000)
+                            ?: throw YoutubeFailure("fallback", "Резервные клиенты не вернули аудио")
                     }
-                    else -> engine.stream(videoId)
+                    else -> try {
+                        engine.stream(videoId)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        // Ручной videoId не меняется: при anti-bot/сетевом отказе
+                        // yt-dlp проверяем тот же ролик через независимые клиенты.
+                        fallbackAudio(videoId, timeoutMs = 8_000) ?: throw failure
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -748,25 +756,21 @@ object UncensorSources {
                 null
             }
         }
+        return fallbackAudio(videoId)
+    }
+
+    /** Тот же videoId через InnerTube и внешние прокси; никакого поиска другой записи. */
+    private suspend fun fallbackAudio(videoId: String, timeoutMs: Long = 16_000): AudioStream? {
         // Прямой клиент и внешние резервы стартуют одновременно. Любой внешний
         // победитель предварительно открывает Range и читает аудиобайты, поэтому
         // быстрый JSON с мёртвой ссылкой не отменяет рабочий direct-поток.
-        return raceFirst(16_000, listOf(
+        val attemptTimeoutMs = (timeoutMs - 2_000).coerceAtLeast(4_000)
+        return raceFirst(timeoutMs, listOf(
             {
-                withTimeoutOrNull(14_000) {
-                    YtmCatalog.getStream(videoId)?.let {
-                        AudioStream(
-                            url = it.url,
-                            mimeType = it.mimeType,
-                            bitrate = it.bitrate,
-                            contentLength = it.contentLength,
-                            userAgent = it.userAgent,
-                        )
-                    }
-                }
+                withTimeoutOrNull(attemptTimeoutMs) { builtInAudio(videoId) }
             },
             {
-                raceFirst(14_000, listOf(
+                raceFirst(attemptTimeoutMs, listOf(
                     { streamCobalt(videoId)?.let { probeExternalStream(it) } },
                     { streamPiped(videoId)?.let { probeExternalStream(it) } },
                     { streamInvidious(videoId)?.let { probeExternalStream(it) } },

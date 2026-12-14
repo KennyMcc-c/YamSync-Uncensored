@@ -354,9 +354,13 @@ private fun ResultCard(
             .fillMaxWidth()
             .pointerHoverIcon(PointerIcon.Hand)
             .clickable { item.wave?.let { onWaveClick?.invoke(it) } },
-        shape = RoundedCornerShape(12.dp),
+        shape = LocalAppStyle.current.cardShape,
         colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+            containerColor = if (LocalAppStyle.current.style == AppInterfaceStyle.ORIGINAL) {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+            } else {
+                appCardColor()
+            }
         )
     ) {
         Column(

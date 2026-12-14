@@ -16,6 +16,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
@@ -44,13 +45,20 @@ import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.Waves
+import androidx.compose.ui.draw.shadow
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.ui.text.font.FontWeight
 import io.github.audiz.ui.AppDialog
+import io.github.audiz.ui.homeFreshSources
 import io.github.audiz.ui.rememberAppNavigationState
 import io.github.audiz.ui.SearchInputField
 import io.github.audiz.ui.SearchResultsList
 import io.github.audiz.ui.ArtistTracksList
 import io.github.audiz.ui.HomeHub
+import io.github.audiz.ui.HomeHeroCoverBackdrop
+import io.github.audiz.ui.rememberHeroBackdropProtection
+import io.github.audiz.ui.rememberSystemInDarkTheme
+import io.github.audiz.ui.rememberCoverBitmap
 import io.github.audiz.ui.CollectionsShowcaseScreen
 import io.github.audiz.ui.PlaylistsDialog
 import io.github.audiz.ui.UpNextDialog
@@ -68,6 +76,13 @@ import io.github.audiz.ui.SettingsDialog
 import io.github.audiz.ui.SettingsState
 import io.github.audiz.ui.SettingsActions
 import io.github.audiz.ui.AppAccentColor
+import io.github.audiz.ui.AppInterfaceStyle
+import io.github.audiz.ui.LocalAppInterfaceStyle
+import io.github.audiz.ui.LocalAppStyle
+import io.github.audiz.ui.AppStyleBackdrop
+import io.github.audiz.ui.appShapes
+import io.github.audiz.ui.appStyleTokens
+import io.github.audiz.ui.appTypography
 import io.github.audiz.ui.buildAppColorScheme
 import io.github.audiz.ui.EqualizerDialog
 import io.github.audiz.ui.CarPlayerLayout
@@ -75,6 +90,8 @@ import io.github.audiz.ui.SplitPlayerLayout
 import io.github.audiz.ui.MobileFullPlayerSheet
 import io.github.audiz.ui.clipAboveMiniPlayer
 import io.github.audiz.ui.PlayerTrackRemovalDialog
+import io.github.audiz.ui.LyricsDialog
+import io.github.audiz.ui.TrackInfoDialog
 import io.github.audiz.ui.WaveThemesDialog
 import io.github.audiz.ui.BackHandler
 import io.github.audiz.dsp.EqualizerEngine
@@ -82,6 +99,9 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+
+/** Базовая высота фоновой обложки главной (как при открытом баннере обновления, чтобы фон не сжимался после его скрытия). */
+private val DEFAULT_HOME_HERO_BACKDROP_HEIGHT = 214.dp
 
 @Composable
 fun App() {
@@ -93,6 +113,25 @@ fun App() {
         searchViewModel.messages.collectLatest { message ->
             messageHost.currentSnackbarData?.dismiss()
             messageHost.showSnackbar(message, duration = SnackbarDuration.Short)
+        }
+    }
+
+    val streamWarningHost = remember { SnackbarHostState() }
+    LaunchedEffect(searchViewModel) {
+        // Фильтрация по текущему треку уже выполняется в PlaybackManager.
+        searchViewModel.playbackManager.streamReadFailures.collectLatest {
+            streamWarningHost.currentSnackbarData?.dismiss()
+            streamWarningHost.showSnackbar(
+                "Нет связи с аудиосервером — трек не загружается",
+                duration = SnackbarDuration.Long
+            )
+        }
+    }
+
+    LaunchedEffect(searchViewModel) {
+        searchViewModel.playbackErrors.collectLatest { message ->
+            streamWarningHost.currentSnackbarData?.dismiss()
+            streamWarningHost.showSnackbar(message, duration = SnackbarDuration.Long)
         }
     }
 
@@ -133,18 +172,49 @@ fun App() {
         }
     }
     
+    val systemInDarkTheme = rememberSystemInDarkTheme()
+    val interfaceStyle = AppInterfaceStyle.fromKey(searchViewModel.interfaceStyle)
     val isDarkTheme = when (searchViewModel.appTheme) {
         "Light" -> false
         "Dark" -> true
-        else -> androidx.compose.foundation.isSystemInDarkTheme()
+        else -> systemInDarkTheme
     }
-    
+
     val selectedAccent = remember(searchViewModel.accentColor) {
         AppAccentColor.fromKey(searchViewModel.accentColor)
     }
 
-    val colors = remember(isDarkTheme, selectedAccent) {
-        buildAppColorScheme(isDarkTheme, selectedAccent)
+    val accentShade = searchViewModel.accentShade
+    val accentTone = searchViewModel.accentTone
+    val styleTokens = appStyleTokens(interfaceStyle)
+    val colors = remember(isDarkTheme, selectedAccent, accentShade, accentTone, interfaceStyle) {
+        buildAppColorScheme(
+            isDarkTheme,
+            selectedAccent,
+            style = interfaceStyle,
+            shade = accentShade,
+            tone = accentTone,
+        )
+    }
+
+    val playlistTrackKeys by remember(searchViewModel) {
+        derivedStateOf {
+            val keys = HashSet<String>()
+            for (ids in searchViewModel.userPlaylistsTrackIds.values) {
+                for (id in ids) {
+                    keys.add(id)
+                    keys.add(id.removePrefix("local:").substringBefore(":"))
+                }
+            }
+            for (playlist in searchViewModel.localPlaylists) {
+                for (path in playlist.trackPaths) {
+                    val normalized = path.replace('\\', '/')
+                    keys.add(normalized)
+                    keys.add(normalized.removePrefix("local:"))
+                }
+            }
+            keys
+        }
     }
 
     CompositionLocalProvider(
@@ -153,14 +223,25 @@ fun App() {
         },
         LocalBackgroundPattern provides searchViewModel.backgroundPattern,
         LocalCustomWallpaper provides searchViewModel.customWallpaper,
+        io.github.audiz.ui.LocalTrackTitleMarqueeMode provides searchViewModel.trackTitleMarqueeMode,
+        io.github.audiz.ui.LocalLikedTrackIds provides searchViewModel.likedTrackIds,
+        io.github.audiz.ui.LocalPlaylistTrackKeys provides playlistTrackKeys,
+        io.github.audiz.ui.LocalToggleTrackLike provides searchViewModel::toggleLikeTrack,
+        LocalAppInterfaceStyle provides interfaceStyle,
+        LocalAppStyle provides styleTokens,
         io.github.audiz.ui.LocalShowVersions provides { track -> versionTrack = track },
     ) {
-    MaterialTheme(colorScheme = colors) {
+    MaterialTheme(
+        colorScheme = colors,
+        shapes = appShapes(styleTokens),
+        typography = appTypography(interfaceStyle),
+    ) {
         Surface(
             modifier = Modifier.fillMaxSize(),
             color = MaterialTheme.colorScheme.background
         ) {
         BoxWithConstraints(Modifier.fillMaxSize().appWallpaper()) {
+            AppStyleBackdrop(interfaceStyle)
             val isLandscapeMobile = searchViewModel.uiMode == "mobile" &&
                 maxWidth >= 600.dp && maxWidth > maxHeight
 
@@ -230,6 +311,7 @@ fun App() {
                 onPlayPause = { searchViewModel.togglePlayPause() },
                 onSeek = { searchViewModel.seekPlayer(it) },
                 onToggleShuffle = { searchViewModel.toggleShuffle() },
+                onToggleRepeat = { searchViewModel.toggleRepeatMode() },
                 onNext = { searchViewModel.playNextTrack() },
                 onPrev = { searchViewModel.playPrevTrack() },
                 onConfigClick = { nav.settingsExpanded = !nav.settingsExpanded },
@@ -242,6 +324,8 @@ fun App() {
                     { versionTrack = searchViewModel.playerActionTrack() }
                 } else null,
                 onShareTrack = searchViewModel::shareCurrentTrack,
+                onOpenLyrics = { dialog = AppDialog.Lyrics },
+                onOpenTrackInfo = { dialog = AppDialog.TrackInfo },
                 onAddToPlaylist = {
                     searchViewModel.playerActionTrack()?.let { dialog = AppDialog.AddToPlaylist(it) }
                 },
@@ -264,9 +348,9 @@ fun App() {
                         )
                     }
                 },
-                onOpenArtist = if (playerState.artistName.isNotBlank()) {
-                    {
-                        searchViewModel.openCurrentTrackArtist {
+                onOpenArtist = if (playerState.artistName.isNotBlank() || playerState.trackArtists.isNotEmpty()) {
+                    { artist ->
+                        searchViewModel.openCurrentTrackArtist(artist) {
                             if (!isLandscapeMobile) nav.updateMobilePlayerExpanded(false)
                         }
                     }
@@ -285,12 +369,70 @@ fun App() {
             )
 
             val mainContent: @Composable () -> Unit = {
+                val effectiveHeroCoverUri = searchViewModel.pinnedHomeHeroCoverUri ?: playerState.coverUri
+                val loadedHeroCover = rememberCoverBitmap(effectiveHeroCoverUri, size = 600)
+                var displayedHeroCover by remember { mutableStateOf(loadedHeroCover) }
+                LaunchedEffect(loadedHeroCover, effectiveHeroCoverUri) {
+                    if (loadedHeroCover != null) {
+                        displayedHeroCover = loadedHeroCover
+                    } else if (effectiveHeroCoverUri.isNullOrBlank()) {
+                        displayedHeroCover = null
+                    }
+                }
+                val isHomeHeroVisible = !showTracksScreen && !isSearchVisible && !nav.showCollections
+                val showHeroCoverBackdrop = isHomeHeroVisible && displayedHeroCover != null &&
+                    searchViewModel.isHomeHeroBackdropEnabled
+                var mainContentTopInRoot by remember { mutableStateOf(0f) }
+                var mainContentWidthPx by remember { mutableIntStateOf(0) }
+                var quickAccessTopInRoot by remember { mutableStateOf<Float?>(null) }
+                val density = LocalDensity.current
+                val defaultHeightPx = with(density) { DEFAULT_HOME_HERO_BACKDROP_HEIGHT.toPx() }
+                val quickTop = quickAccessTopInRoot
+                val measuredUnscrolledPx = if (quickTop != null) {
+                    quickTop - mainContentTopInRoot + homeScrollState.value
+                } else {
+                    defaultHeightPx
+                }
+                val unscrolledHeightPx = maxOf(measuredUnscrolledPx, defaultHeightPx)
+                val visibleHeightPx = (unscrolledHeightPx - homeScrollState.value).coerceAtLeast(0f)
+                val heroAspect = if (mainContentWidthPx > 0 && unscrolledHeightPx > 1f) {
+                    mainContentWidthPx / unscrolledHeightPx
+                } else {
+                    1.53f
+                }
+                val heroBackdropProtection = rememberHeroBackdropProtection(
+                    bitmap = displayedHeroCover.takeIf { showHeroCoverBackdrop },
+                    containerAspect = heroAspect,
+                    isDarkTheme = isDarkTheme,
+                )
+
                 Box(
-                    modifier = Modifier.fillMaxSize()
-                        .padding(horizontal = if (showTracksScreen) 8.dp else 16.dp)
-                        .padding(top = if (showTracksScreen) 6.dp else 16.dp)
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .onGloballyPositioned {
+                            mainContentTopInRoot = it.positionInRoot().y
+                            mainContentWidthPx = it.size.width
+                        }
                 ) {
-                    Column(modifier = Modifier.fillMaxSize()) {
+                    if (isHomeHeroVisible) {
+                        // key: при переключении настройки состояние анимации фона создаётся заново.
+                        key(searchViewModel.isHomeHeroBackdropEnabled) {
+                            HomeHeroCoverBackdrop(
+                                coverBitmap = displayedHeroCover.takeIf { showHeroCoverBackdrop },
+                                heightDp = with(density) { visibleHeightPx.toDp() },
+                                unscrolledHeightDp = with(density) { unscrolledHeightPx.toDp() },
+                                backdropProtection = heroBackdropProtection,
+                                modifier = Modifier.align(Alignment.TopCenter),
+                            )
+                        }
+                    }
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = if (showTracksScreen) 8.dp else 16.dp)
+                            .padding(top = if (showTracksScreen) 6.dp else 16.dp)
+                    ) {
                         if (!showTracksScreen) {
                             BackHandler(enabled = isSearchVisible || nav.showCollections) {
                                 if (isSearchVisible) searchViewModel.clearSearch() else nav.showCollections = false
@@ -320,6 +462,7 @@ fun App() {
                                             onClear = { searchViewModel.clearSearch() },
                                             isLoading = searchViewModel.activeSearchQuery == searchViewModel.searchQuery.trim(),
                                             onSettingsClick = { nav.settingsExpanded = true },
+                                            frostedBackdrop = showHeroCoverBackdrop,
                                             loadSuggestions = searchViewModel::getSearchSuggestions,
                                             onSuggestionClick = searchViewModel::selectSearchSuggestion
                                         )
@@ -346,7 +489,7 @@ fun App() {
                                 enter = expandVertically() + fadeIn(),
                                 exit = shrinkVertically() + fadeOut()
                             ) {
-                                Column(Modifier.padding(top = 12.dp)) {
+                                Column(Modifier.padding(top = if (nav.showCollections) 4.dp else 12.dp)) {
                                     if (nav.showCollections) {
                                         CollectionsShowcaseScreen(
                                             personalPlaylists = searchViewModel.personalPlaylists,
@@ -389,6 +532,10 @@ fun App() {
                                         HomeHub(
                                             viewModel = searchViewModel,
                                             scrollState = homeScrollState,
+                                            hasHeroCover = showHeroCoverBackdrop,
+                                            heroBackdropProtection = heroBackdropProtection,
+                                            onAddToPlaylist = { track -> dialog = AppDialog.AddToPlaylist(track) },
+                                            onQuickAccessTopInRoot = { quickAccessTopInRoot = it },
                                             onOpenMediaLibrary = {
                                                 searchViewModel.resetBrowsedFolder()
                                                 dialog = AppDialog.MediaLibrary
@@ -683,6 +830,9 @@ fun App() {
                             },
                             onUnlikeArtist = { artist -> searchViewModel.toggleArtistLikeMixed(artist) },
                             onUnlikeAlbum = { album -> searchViewModel.toggleAlbumLike(album) },
+                            explicitAlbums = searchViewModel.explicitAlbums,
+                            explicitAlbumsLoading = searchViewModel.explicitAlbumsLoading,
+                            onOpenExplicitAlbum = { album -> searchViewModel.loadAlbumTracks(album.id, album.title) },
                             // Каталог Deezer: сердечко лайка открытого исполнителя
                             dzArtistLike = searchViewModel.openedDeezerArtist,
                             isDzArtistLiked = { id -> searchViewModel.isDeezerArtistLiked(id) },
@@ -722,6 +872,20 @@ fun App() {
                             onStartArtistWave = { artistId, artistName ->
                                 searchViewModel.startArtistWave(artistId, artistName)
                             },
+                            onDownloadAllTracks = if (!isWaveQueue && !searchViewModel.isDownloadedTracksScreen) {
+                                { searchViewModel.downloadCurrentTrackListToLocal() }
+                            } else null,
+                            activeDownloadProgress = searchViewModel.activePlaylistDownloadProgress,
+                            onCancelDownload = { searchViewModel.cancelPlaylistDownload() },
+                            onDeleteLocalPlaylist = if (!isWaveQueue && searchViewModel.isDownloadedTracksScreen) {
+                                searchViewModel.localPlaylists
+                                    .firstOrNull { it.title == searchViewModel.currentScreenTitle }
+                                    ?.let { localPl -> { dialog = AppDialog.DeleteLocalPlaylist(localPl) } }
+                            } else null,
+                            sortOrder = searchViewModel.currentTrackListSort,
+                            onSelectSortField = if (!isWaveQueue) { field ->
+                                searchViewModel.selectTrackListSort(field)
+                            } else null,
                             // FckCensor: торрент — кнопка «С торрента» в шапке экрана,
                             torrentQuery = searchViewModel.torrentQueryForCurrentScreen(),
                             torrentMenuItems = { track, dismiss ->
@@ -734,6 +898,10 @@ fun App() {
                                 )
                             },
                             onOpenTorrentSearch = { q -> searchViewModel.openTorrentSearch(q) },
+                            onPlayTorrentTrack = searchViewModel::playTorrentLikedTrack,
+                            onUnlikeTorrentTrack = { io.github.audiz.TorrentLikesStore.toggleTrack(it) },
+                            onUnlikeTorrentArtist = { io.github.audiz.TorrentLikesStore.toggleArtist(it) },
+                            onUnlikeTorrentAlbum = { io.github.audiz.TorrentLikesStore.toggleAlbum(it) },
                         )
                     }
                     }
@@ -755,7 +923,7 @@ fun App() {
                             manager = starPromptManager,
                             // Окна «Далее» и удаления трека из плеера подсказку не скрывают.
                             canShow = !nav.settingsExpanded &&
-                                (dialog == null || dialog is AppDialog.UpNext || dialog is AppDialog.PlayerTrackRemoval) &&
+                                (dialog == null || dialog is AppDialog.UpNext || dialog is AppDialog.PlayerTrackRemoval || dialog is AppDialog.Lyrics || dialog is AppDialog.TrackInfo) &&
                                 !showYamSyncDialog && !(isMobileUi && nav.isMobilePlayerExpanded) &&
                                 searchViewModel.errorMessage == null && !searchViewModel.isLoading &&
                                 !searchViewModel.isPlayTrackLoading,
@@ -828,6 +996,9 @@ fun App() {
                         }
                     }
                     if (showFullPlayer) {
+                        val playback = searchViewModel.playbackManager
+                        val nextSwipe by remember(playback) { derivedStateOf { playback.planSwipe(previous = false) } }
+                        val previousSwipe by remember(playback) { derivedStateOf { playback.planSwipe(previous = true) } }
                         val miniPlayerTop = miniPlayerTopInRoot?.minus(appTopInRoot)
                         val overlayModifier = if (!nav.isMobilePlayerExpanded &&
                             !nav.isDraggingMobilePlayerOpen && miniPlayerTop != null
@@ -845,9 +1016,59 @@ fun App() {
                                     }
                                     IntOffset(0, top.coerceIn(0f, heightPx).roundToInt())
                                 },
-                                backHandlerEnabled = nav.isMobilePlayerExpanded
+                                backHandlerEnabled = nav.isMobilePlayerExpanded,
+                                nextSwipe = nextSwipe,
+                                previousSwipe = previousSwipe,
+                                onCommitSwipe = playback::commitSwipe,
+                                findSwipeCoverFile = playback::findSwipeCoverFile,
                             )
                         }
+                    }
+                }
+            }
+
+            SnackbarHost(
+                hostState = streamWarningHost,
+                modifier = Modifier.align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    .widthIn(max = 400.dp),
+            ) { warning ->
+                val errorColors = MaterialTheme.colorScheme
+                Snackbar(
+                    shape = RoundedCornerShape(16.dp),
+                    containerColor = errorColors.errorContainer,
+                    contentColor = errorColors.onErrorContainer,
+                    modifier = Modifier.shadow(8.dp, RoundedCornerShape(16.dp)),
+                    dismissAction = {
+                        IconButton(
+                            onClick = warning::dismiss,
+                            modifier = Modifier.pointerHoverIcon(PointerIcon.Hand),
+                        ) {
+                            Icon(
+                                Icons.Default.Close,
+                                contentDescription = "Закрыть уведомление",
+                                tint = errorColors.onErrorContainer,
+                            )
+                        }
+                    },
+                ) {
+                    androidx.compose.foundation.layout.Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(
+                            Icons.Default.Warning,
+                            contentDescription = null,
+                            tint = errorColors.error,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Text(
+                            warning.visuals.message,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
                     }
                 }
             }
@@ -865,6 +1086,9 @@ fun App() {
                     selectedQuality = searchViewModel.selectedQuality,
                     appTheme = searchViewModel.appTheme,
                     accentColor = searchViewModel.accentColor,
+                    accentShade = searchViewModel.accentShade,
+                    accentTone = searchViewModel.accentTone,
+                    interfaceStyle = searchViewModel.interfaceStyle,
                     backgroundPattern = searchViewModel.backgroundPattern,
                     customWallpaper = searchViewModel.customWallpaper,
                     isWallpaperImporting = searchViewModel.isWallpaperImporting,
@@ -889,6 +1113,17 @@ fun App() {
                     fckRecentReplacements = searchViewModel.fckRecentReplacements,
                     waveLoopProtectionEnabled = searchViewModel.waveLoopProtectionEnabled,
                     waveLoopHistoryLimit = searchViewModel.waveLoopHistoryLimit,
+                    isSpectrumVisualizerEnabled = searchViewModel.isSpectrumVisualizerEnabled,
+                    isLyricsTranslationEnabled = searchViewModel.isLyricsTranslationEnabled,
+                    trackTitleMarqueeMode = searchViewModel.trackTitleMarqueeMode,
+                    isHomeHeroBackdropEnabled = searchViewModel.isHomeHeroBackdropEnabled,
+                    isHomeHeroCoverPinned = searchViewModel.isHomeHeroCoverPinned,
+                    canPinHomeHeroCover = searchViewModel.isHomeHeroCoverPinned || !playerState.coverUri.isNullOrBlank(),
+                    isHomeRowCoversEnabled = searchViewModel.isHomeRowCoversEnabled,
+                    isHomeRowCoversPinned = searchViewModel.isHomeRowCoversPinned,
+                    homeLayout = searchViewModel.homeLayout,
+                    homeFreshSourceKey = searchViewModel.homeFreshSourceKey,
+                    homeFreshSources = searchViewModel.homeFreshSources(),
                 ),
                 actions = SettingsActions(
                     onClose = {
@@ -906,6 +1141,9 @@ fun App() {
                     onSaveQuality = { searchViewModel.saveQuality(it) },
                     onSaveTheme = { searchViewModel.saveTheme(it) },
                     onSaveAccentColor = { searchViewModel.saveAccentColor(it) },
+                    onChangeAccentShade = { shade, persist -> searchViewModel.updateAccentShade(shade, persist) },
+                    onChangeAccentTone = { tone, persist -> searchViewModel.updateAccentTone(tone, persist) },
+                    onSaveInterfaceStyle = { searchViewModel.saveInterfaceStyle(it) },
                     onSaveBackgroundPattern = searchViewModel::saveBackgroundPattern,
                     onChooseWallpaper = chooseWallpaper,
                     onSaveMusicPath = { searchViewModel.saveMusicPath(it) },
@@ -933,6 +1171,17 @@ fun App() {
                     onResetFckMatchCache = searchViewModel::resetFckMatchCache,
                     onToggleWaveLoopProtection = searchViewModel::setWaveLoopProtection,
                     onSaveWaveLoopHistoryLimit = searchViewModel::saveWaveLoopHistoryLimit,
+                    onToggleSpectrumVisualizer = searchViewModel::toggleSpectrumVisualizer,
+                    onToggleLyricsTranslation = searchViewModel::toggleLyricsTranslation,
+                    onSaveTrackTitleMarqueeMode = searchViewModel::saveTrackTitleMarqueeMode,
+                    onToggleHomeHeroBackdrop = searchViewModel::toggleHomeHeroBackdrop,
+                    onToggleHomeHeroCoverPinned = { pinned ->
+                        searchViewModel.toggleHomeHeroCoverPinned(pinned, playerState.coverUri)
+                    },
+                    onToggleHomeRowCovers = searchViewModel::toggleHomeRowCovers,
+                    onToggleHomeRowCoversPinned = searchViewModel::toggleHomeRowCoversPinned,
+                    onSaveHomeLayout = searchViewModel::saveHomeLayout,
+                    onSaveHomeFreshSource = searchViewModel::saveHomeFreshSource,
                 )
             )
 
@@ -973,6 +1222,46 @@ fun App() {
                     onDismiss = { dialog = null }
                 )
 
+                AppDialog.Lyrics -> LyricsDialog(
+                    state = playerState,
+                    positionProvider = { searchViewModel.playerPositionMs },
+                    isTranslationEnabled = searchViewModel.isLyricsTranslationEnabled,
+                    loadLyricsVariants = searchViewModel::loadTrackLyricsVariants,
+                    translateLyrics = searchViewModel::translateTrackLyrics,
+                    getSavedOffsetMs = searchViewModel::getLyricsOffsetMs,
+                    onOffsetChange = searchViewModel::setLyricsOffsetMs,
+                    getSavedVariantIndex = searchViewModel::getLyricsVariantIndex,
+                    onVariantIndexChange = searchViewModel::setLyricsVariantIndex,
+                    onSeek = playerActions.onSeek,
+                    onPlayPause = playerActions.onPlayPause,
+                    onDismiss = { dialog = null },
+                )
+
+                AppDialog.TrackInfo -> TrackInfoDialog(
+                    state = playerState,
+                    loadTrackInfo = searchViewModel::loadTrackExtendedInfo,
+                    onOpenArtist = playerActions.onOpenArtist,
+                    onOpenAlbum = { albumId, albumTitle ->
+                        if (!isLandscapeMobile) nav.updateMobilePlayerExpanded(false)
+                        searchViewModel.loadAlbumTracks(albumId, albumTitle)
+                    },
+                    onPlaySimilarTrack = { simTrack ->
+                        searchViewModel.playTrack(
+                            trackId = simTrack.id,
+                            trackTitle = simTrack.title,
+                            artistName = simTrack.artists.joinToString(", ") { it.name },
+                            albumId = simTrack.albums.firstOrNull()?.id,
+                        )
+                    },
+                    onQueueSimilarTrack = { simTrack ->
+                        searchViewModel.addToUpNext(simTrack)
+                    },
+                    onAddSimilarTrackToPlaylist = { simTrack ->
+                        dialog = AppDialog.AddToPlaylist(simTrack)
+                    },
+                    onDismiss = { dialog = null },
+                )
+
                 is AppDialog.AddToPlaylist -> AddToPlaylistDialog(
                     track = current.track,
                     viewModel = searchViewModel,
@@ -986,6 +1275,29 @@ fun App() {
                     onConfirm = { target, selection ->
                         dialog = null
                         searchViewModel.applyPlayerTrackRemoval(target, selection)
+                    }
+                )
+
+                is AppDialog.DeleteLocalPlaylist -> io.github.audiz.ui.playlists.DeletePlaylistConfirmDialog(
+                    playlist = current.playlist,
+                    onDismiss = { dialog = null },
+                    onConfirm = { deletePlaylist, deleteAllTracks ->
+                        dialog = null
+                        searchViewModel.applyLocalPlaylistRemoval(
+                            playlistId = current.playlist.id,
+                            deletePlaylist = deletePlaylist,
+                            deleteDownloadedTracks = deleteAllTracks
+                        )
+                        if (deletePlaylist && searchViewModel.isDownloadedTracksScreen &&
+                            searchViewModel.currentScreenTitle == current.playlist.title
+                        ) {
+                            searchViewModel.closeArtistTracks()
+                        } else if (!deletePlaylist && deleteAllTracks &&
+                            searchViewModel.isDownloadedTracksScreen &&
+                            searchViewModel.currentScreenTitle == current.playlist.title
+                        ) {
+                            searchViewModel.openLocalPlaylist(current.playlist.copy(trackPaths = emptyList()))
+                        }
                     }
                 )
 
@@ -1049,6 +1361,67 @@ fun App() {
         }
     }
 }
+}
+
+@Composable
+private fun PlaylistDownloadReportDialog(
+    report: io.github.audiz.playlist.PlaylistDownloadReport,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = "Не удалось скачать: ${report.failedTracks.size}",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 320.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Плейлист «${report.playlistTitle}»: скачано ${report.newlyDownloadedCount}, уже на диске ${report.alreadyOnDiskCount}, ошибок ${report.failedTracks.size}.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                HorizontalDivider()
+                report.failedTracks.forEach { item ->
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = item.label,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = item.reason,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onDismiss,
+                modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)
+            ) {
+                Text("Понятно")
+            }
+        }
+    )
 }
 
 @Composable

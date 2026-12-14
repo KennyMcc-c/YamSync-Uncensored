@@ -372,7 +372,11 @@ class MediaStreamClient(
     }
 
     suspend fun fetchImageBytes(url: String): ByteArray? {
-        val cleanUrl = if (!url.startsWith("http://") && !url.startsWith("https://")) "https://$url" else url
+        val cleanUrl = when {
+            url.startsWith("//") -> "https:$url"
+            !url.startsWith("http://") && !url.startsWith("https://") -> "https://$url"
+            else -> url
+        }
         // Чередуем стратегии, чтобы ни один вид сбоя не оставил обложку пустой:
         // 0/2 — основной хост, 1/3 — запасной узел CDN (e-cdns-images ↔ cdns-images);
         // 0/1 — полные браузерные заголовки (анти-403), 2/3 — минимальные
@@ -389,7 +393,7 @@ class MediaStreamClient(
                     }
                     header("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36")
                     if (attempt < 2) {
-                        header("Accept", "image/avif,image/webp,image/*,*/*;q=0.8")
+                        header("Accept", "image/webp,image/*,*/*;q=0.8")
                         if ("dzcdn.net" in attemptUrl) header("Referer", "https://www.deezer.com/")
                     }
                 }
@@ -525,8 +529,8 @@ class MediaStreamClient(
     }
 
     /** Размер файла по Range-запросу (для аудиозамен FckCensor без get-file-info). */
-    suspend fun fetchContentSize(url: String): Long? {
-        val resp = getWithRedirects(url, 0L, 0L)
+    suspend fun fetchContentSize(url: String, userAgent: String? = null): Long? {
+        val resp = getWithRedirects(url, 0L, 0L, userAgent = userAgent)
         return when (resp.status) {
             HttpStatusCode.PartialContent ->
                 resp.headers["Content-Range"]?.substringAfterLast('/')?.trim()?.toLongOrNull()

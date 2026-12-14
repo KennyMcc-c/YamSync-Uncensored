@@ -12,10 +12,20 @@ Android wrapper / packaged Python and QuickJS:
 io.github.junkfood02.youtubedl-android:library:0.18.1
 https://github.com/yausername/youtubedl-android
 Wrapper license: GPL-3.0; see TUNE-LICENSE.txt for the GPL v3 text.
-Python and QuickJS retain their upstream licenses and notices in the
-packaged runtime archives. Upstream build instructions and sources:
+Python and the wrapper's bundled QuickJS retain their upstream licenses and
+notices in the packaged runtime archives. Upstream build instructions and sources:
 https://github.com/yausername/youtubedl-android/blob/master/BUILD_PYTHON.md
 https://github.com/yausername/youtubedl-android/blob/master/BUILD_FFMPEG.md
+
+Standalone QuickJS JavaScript runtime for yt-dlp:
+Version: 2026-06-04
+Source: https://bellard.org/quickjs/quickjs-2026-06-04.tar.xz
+Project: https://bellard.org/quickjs/
+License: MIT; see QUICKJS-MIT.txt.
+Built for Android API 26+ (arm64-v8a, armeabi-v7a, x86, x86_64) with
+Android NDK r27d. The selected executable is SHA-256 verified before installation.
+QuickJS solves JavaScript challenges only; it is not a VPN, a DPI circumvention
+engine, a PO Token provider, or a guarantee against YouTube IP/bot restrictions.
 
 NewPipe and PipePipe were reviewed for UX/reference only; their player engines
 and extractor implementations are not included in this module.

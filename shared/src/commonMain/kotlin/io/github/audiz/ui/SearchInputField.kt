@@ -27,6 +27,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.key.Key
@@ -58,10 +60,25 @@ internal fun SearchInputField(
     isLoading: Boolean,
     onClear: (() -> Unit)? = null,
     onSettingsClick: (() -> Unit)? = null,
+    frostedBackdrop: Boolean = false,
     modifier: Modifier = Modifier,
     loadSuggestions: (String) -> Flow<List<SearchSuggestion>> = { emptyFlow() },
     onSuggestionClick: (SearchSuggestion) -> Unit = {}
 ) {
+    val styleTokens = LocalAppStyle.current
+    val colors = MaterialTheme.colorScheme
+    val isDarkTheme = colors.surface.luminance() < 0.5f
+    val frostedFill = if (frostedBackdrop) {
+        if (isDarkTheme) colors.surfaceContainerLow.copy(alpha = 0.52f)
+        else colors.surface.copy(alpha = 0.84f)
+    } else {
+        Color.Transparent
+    }
+    val idleBorderColor = if (frostedBackdrop) {
+        colors.onSurface.copy(alpha = if (isDarkTheme) 0.22f else 0.14f)
+    } else {
+        colors.outlineVariant
+    }
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused by interactionSource.collectIsFocusedAsState()
     val clipboardManager = androidx.compose.ui.platform.LocalClipboardManager.current
@@ -115,8 +132,16 @@ internal fun SearchInputField(
                 .height(42.dp)
                 .border(
                     width = if (isFocused || isLink) 1.5.dp else 1.dp,
-                    color = if (isLink) MaterialTheme.colorScheme.primary else if (isFocused) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
-                    shape = RoundedCornerShape(12.dp)
+                    color = if (isLink || isFocused) colors.primary else idleBorderColor,
+                    shape = styleTokens.fieldShape
+                )
+                .background(
+                    color = if (frostedBackdrop) {
+                        frostedFill
+                    } else {
+                        appCardColor().copy(alpha = if (isFocused) 0.94f else 0.72f)
+                    },
+                    shape = styleTokens.fieldShape,
                 )
                 .padding(horizontal = if (narrow) 6.dp else 12.dp),
             verticalAlignment = Alignment.CenterVertically
@@ -261,7 +286,7 @@ internal fun SearchInputField(
                     .height(42.dp)
                     .pointerHoverIcon(PointerIcon.Hand),
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                shape = RoundedCornerShape(12.dp)
+                shape = styleTokens.buttonShape
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,

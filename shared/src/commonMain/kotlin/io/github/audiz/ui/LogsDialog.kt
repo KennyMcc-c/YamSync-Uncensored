@@ -46,9 +46,9 @@ fun LogsDialog(
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         Card(
-            shape = RoundedCornerShape(16.dp),
+            shape = LocalAppStyle.current.cardShape,
             colors = CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.surface
+                containerColor = appCardColor()
             ),
             elevation = CardDefaults.cardElevation(10.dp),
             modifier = Modifier
@@ -146,7 +146,7 @@ fun LogsDialog(
                         .fillMaxWidth()
                         .background(
                             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                            shape = RoundedCornerShape(8.dp)
+                            shape = LocalAppStyle.current.buttonShape
                         )
                         .padding(8.dp)
                 ) {

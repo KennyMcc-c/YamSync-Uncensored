@@ -46,6 +46,7 @@ private val BitTorrentIcon: ImageVector by lazy {
 }
 
 /** Torrent search has its own screen and query. Launch it without changing the catalog. */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun SearchEngineSelector(
     source: SearchSource,
@@ -93,31 +94,56 @@ internal fun SearchEngineSelector(
             }
             Icon(Icons.Default.ArrowDropDown, null, Modifier.size(18.dp))
         }
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            SearchSource.entries.forEach { item ->
-                if (item == SearchSource.YOUTUBE_VIDEO && io.github.audiz.fckcensor.YoutubeEngines.installed == null) return@forEach
-                DropdownMenuItem(
-                    text = { Text(item.label, maxLines = 1) },
-                    leadingIcon = { SourceIcon(item) },
-                    trailingIcon = {
-                        if (item == source) Icon(Icons.Default.Check, "Выбрано", tint = colors.primary)
-                    },
-                    onClick = {
-                        expanded = false
-                        onSourceChange(item)
-                    },
-                )
+        val select: (SearchSource) -> Unit = {
+            expanded = false
+            onSourceChange(it)
+        }
+        val openTorrents = {
+            expanded = false
+            onTorrentClick()
+        }
+        if (SearchUiSettings.config.sourcesInSheet) {
+            if (expanded) {
+                ModalBottomSheet(onDismissRequest = { expanded = false }) {
+                    Text(
+                        "Источник поиска",
+                        style = MaterialTheme.typography.titleLarge,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                    )
+                    SearchSourcePickerItems(source, select, openTorrents)
+                    Spacer(Modifier.height(20.dp))
+                }
             }
-            DropdownMenuItem(
-                text = { Text("Поиск торрентов") },
-                leadingIcon = { RoundIcon(Color(0xFF1677A8), BitTorrentIcon) },
-                onClick = {
-                    expanded = false
-                    onTorrentClick()
-                },
-            )
+        } else {
+            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                SearchSourcePickerItems(source, select, openTorrents)
+            }
         }
     }
+}
+
+@Composable
+private fun SearchSourcePickerItems(
+    source: SearchSource,
+    onSelect: (SearchSource) -> Unit,
+    onTorrentClick: () -> Unit,
+) {
+    SearchUiSettings.visibleSources.forEach { item ->
+        if (item == SearchSource.YOUTUBE_VIDEO && io.github.audiz.fckcensor.YoutubeEngines.installed == null) return@forEach
+        DropdownMenuItem(
+            text = { Text(item.label, maxLines = 1) },
+            leadingIcon = { SourceIcon(item) },
+            trailingIcon = {
+                if (item == source) Icon(Icons.Default.Check, "Выбрано", tint = MaterialTheme.colorScheme.primary)
+            },
+            onClick = { onSelect(item) },
+        )
+    }
+    DropdownMenuItem(
+        text = { Text("Поиск торрентов") },
+        leadingIcon = { RoundIcon(Color(0xFF1677A8), BitTorrentIcon) },
+        onClick = onTorrentClick,
+    )
 }
 
 @Composable

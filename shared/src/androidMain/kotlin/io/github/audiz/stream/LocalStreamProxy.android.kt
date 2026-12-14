@@ -22,6 +22,7 @@ actual object LocalStreamProxy {
     @Volatile private var getMusicStoragePathFunc: (() -> String)? = null
     @Volatile private var isRecordToDiskFunc: (() -> Boolean)? = null
     @Volatile private var onTrackSavedCallback: ((trackId: String, filePath: String) -> Unit)? = null
+    @Volatile private var onStreamReadFailedCallback: ((trackId: String) -> Unit)? = null
 
     private val proxyScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val activeDownloadJobs = ConcurrentHashMap<String, Job>()
@@ -31,12 +32,14 @@ actual object LocalStreamProxy {
         repository: MusicRepository,
         getMusicStoragePath: () -> String,
         isRecordToDisk: () -> Boolean,
-        onTrackSaved: ((trackId: String, filePath: String) -> Unit)?
+        onTrackSaved: ((trackId: String, filePath: String) -> Unit)?,
+        onStreamReadFailed: ((trackId: String) -> Unit)?
     ) {
         this.repository = repository
         this.getMusicStoragePathFunc = getMusicStoragePath
         this.isRecordToDiskFunc = isRecordToDisk
         this.onTrackSavedCallback = onTrackSaved
+        this.onStreamReadFailedCallback = onStreamReadFailed
         this.isStarted = true
         AppLogger.d("LocalStreamProxy", "⚡ [StreamProxy] Android LocalStreamProxy активирован (MediaDataSource)")
     }
@@ -48,6 +51,7 @@ actual object LocalStreamProxy {
         activeDownloadJobs.clear()
         activeDataSources.values.forEach { it.close() }
         activeDataSources.clear()
+        onStreamReadFailedCallback = null
         AppLogger.d("LocalStreamProxy", "⚡ [StreamProxy] Android LocalStreamProxy остановлен")
     }
 
@@ -100,6 +104,7 @@ actual object LocalStreamProxy {
             trackId = trackId,
             quality = quality,
             onClosed = { closed -> activeDataSources.remove(trackId, closed) },
+            onStreamReadFailed = { onStreamReadFailedCallback?.invoke(trackId) },
             onMetaLoaded = { meta ->
                 if (key == downloadKey(trackId)) {
                     repo.onPlaybackStreamMeta?.invoke(trackId, meta)

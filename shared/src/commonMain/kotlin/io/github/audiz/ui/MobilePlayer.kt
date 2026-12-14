@@ -30,11 +30,16 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
+import io.github.audiz.models.FullTrackInfo
 import io.github.audiz.player.PlayerActions
+import io.github.audiz.player.PlayerSwipePlan
 import io.github.audiz.player.PlayerUiState
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.PointerId
@@ -47,6 +52,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -112,12 +119,16 @@ fun MobileMiniPlayerBar(
             .fillMaxWidth()
             .onGloballyPositioned { miniPlayerCoordinates = it }
             .then(expandDragModifier)
-            .border(0.5.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f), RoundedCornerShape(16.dp)),
-        shape = RoundedCornerShape(16.dp),
-        elevation = CardDefaults.elevatedCardElevation(defaultElevation = 8.dp),
-        colors = CardDefaults.elevatedCardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceColorAtElevation(4.dp)
-        )
+            .border(
+                LocalAppStyle.current.cardBorderWidth,
+                MaterialTheme.colorScheme.primary.copy(alpha = LocalAppStyle.current.cardBorderAlpha),
+                LocalAppStyle.current.cardShape,
+            ),
+        shape = LocalAppStyle.current.cardShape,
+        elevation = CardDefaults.elevatedCardElevation(
+            defaultElevation = if (LocalAppInterfaceStyle.current == AppInterfaceStyle.AURORA) 12.dp else 8.dp,
+        ),
+        colors = CardDefaults.elevatedCardColors(containerColor = appCardColor())
     ) {
         Column(
             modifier = Modifier.fillMaxWidth().appWallpaper(),
@@ -196,7 +207,7 @@ fun MobileMiniPlayerBar(
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize()
                             )
-                            if (state.isActivelyPlaying) {
+                            if (state.isActivelyPlaying && state.isSpectrumVisualizerEnabled) {
                                 Box(
                                     modifier = Modifier
                                         .fillMaxSize()
@@ -210,7 +221,7 @@ fun MobileMiniPlayerBar(
                                     )
                                 }
                             }
-                        } else if (state.isActivelyPlaying) {
+                        } else if (state.isActivelyPlaying && state.isSpectrumVisualizerEnabled) {
                             NowPlayingIndicator(
                                 isPlaying = true,
                                 color = MaterialTheme.colorScheme.onPrimary,
@@ -390,12 +401,16 @@ private suspend fun PointerInputScope.detectPlayerDrag(
 }
 
 @Composable
-fun MobileFullPlayerSheet(
+internal fun MobileFullPlayerSheet(
     state: PlayerUiState,
     actions: PlayerActions,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
-    backHandlerEnabled: Boolean = true
+    backHandlerEnabled: Boolean = true,
+    nextSwipe: PlayerSwipePlan? = null,
+    previousSwipe: PlayerSwipePlan? = null,
+    onCommitSwipe: (PlayerSwipePlan) -> Boolean = { false },
+    findSwipeCoverFile: suspend (FullTrackInfo) -> String? = { null },
 ) {
     BackHandler(enabled = backHandlerEnabled, onBack = onDismiss)
 
@@ -407,43 +422,102 @@ fun MobileFullPlayerSheet(
     val currentState by rememberUpdatedState(state)
     val swipeGuard = remember { PlayerSwipeGuard() }
     val controlModifier = swipeGuard.controlModifier
-    val trackDragOffsetX = remember { mutableFloatStateOf(0f) }
+    val trackSwipeFraction = remember { mutableFloatStateOf(0f) }
+    val currentNextSwipe by rememberUpdatedState(nextSwipe)
+    val currentPreviousSwipe by rememberUpdatedState(previousSwipe)
+    val commitSwipe by rememberUpdatedState(onCommitSwipe)
+    var swipePlan by remember { mutableStateOf<PlayerSwipePlan?>(null) }
+    var outgoingState by remember { mutableStateOf<PlayerUiState?>(null) }
+    var swipeInProgress by remember { mutableStateOf(false) }
+    var slideFinished by remember { mutableStateOf(false) }
+    var slideJob by remember { mutableStateOf<Job?>(null) }
+    val nextCover = rememberTrackSwipeCover(nextSwipe?.track, findSwipeCoverFile)
+    val previousCover = rememberTrackSwipeCover(swipePlan?.takeIf { it.previous }?.track, findSwipeCoverFile)
+    val currentNextCover by rememberUpdatedState(nextCover)
+    val currentPreviousCover by rememberUpdatedState(previousCover)
+    // Hold the selected bitmap through the exit animation even if playback has already planned another track.
+    var confirmedCover by remember { mutableStateOf<ImageBitmap?>(null) }
+
+    fun animateSwipe(destination: Float, onFinished: () -> Unit) {
+        slideJob?.cancel()
+        slideJob = coroutineScope.launch {
+            animate(trackSwipeFraction.floatValue, destination, animationSpec = tween(180, easing = FastOutSlowInEasing)) { value, _ ->
+                trackSwipeFraction.floatValue = value
+            }
+            onFinished()
+        }
+    }
+
+    fun cancelSwipe() {
+        swipeInProgress = false
+        animateSwipe(0f) { swipePlan = null }
+    }
+
+    LaunchedEffect(nextSwipe, previousSwipe) {
+        val plan = swipePlan
+        if (swipeInProgress && plan != null && plan != (if (plan.previous) previousSwipe else nextSwipe)) {
+            cancelSwipe()
+        }
+    }
+
+    LaunchedEffect(slideFinished, state.isNextLoading, state.isPrevLoading, state.isPlayLoading) {
+        if (slideFinished && !state.isNextLoading && !state.isPrevLoading && !state.isPlayLoading) {
+            trackSwipeFraction.floatValue = 0f
+            swipePlan = null
+            outgoingState = null
+            confirmedCover = null
+            slideFinished = false
+        }
+    }
+
     val trackSwipeModifier = Modifier.pointerInput(swipeGuard) {
         val swipeThreshold = 64.dp.toPx()
-        var dragDistance = 0f
-        var startingOffset = 0f
-        var settleJob: Job? = null
-
-        fun settle() {
-            settleJob = coroutineScope.launch {
-                animate(trackDragOffsetX.floatValue, 0f, animationSpec = tween(180, easing = FastOutSlowInEasing)) { value, _ ->
-                    trackDragOffsetX.floatValue = value
-                }
-            }
-        }
-
+        var distance = 0f
         detectPlayerDrag(
             guard = swipeGuard,
             orientation = Orientation.Horizontal,
             onDragStart = {
-                settleJob?.cancel()
-                startingOffset = trackDragOffsetX.floatValue
-                dragDistance = 0f
+                val playback = currentState
+                if (outgoingState == null && !playback.isNextLoading && !playback.isPrevLoading && !playback.isPlayLoading) {
+                    slideJob?.cancel()
+                    swipeInProgress = true
+                    distance = trackSwipeFraction.floatValue * size.width
+                }
             },
-            onDrag = { dragAmount ->
-                dragDistance += dragAmount
-                trackDragOffsetX.floatValue = startingOffset + dragDistance
+            onDrag = { amount ->
+                if (swipeInProgress) {
+                    val width = size.width.toFloat().coerceAtLeast(1f)
+                    distance = (distance + amount).coerceIn(-width, width)
+                    swipePlan = if (distance > 0f) currentPreviousSwipe else currentNextSwipe
+                    val fraction = distance / width
+                    trackSwipeFraction.floatValue = if (swipePlan == null) fraction * 0.12f else fraction
+                }
             },
             onDragEnd = {
-                when {
-                    dragDistance <= -swipeThreshold && !currentState.isNextLoading ->
-                        currentActions.onNext?.invoke()
-                    dragDistance >= swipeThreshold && !currentState.isPrevLoading ->
-                        currentActions.onPrev?.invoke()
+                if (swipeInProgress) {
+                    val plan = swipePlan
+                    swipeInProgress = false
+                    if (plan != null && kotlin.math.abs(distance) >= swipeThreshold) {
+                        // Сначала плавно доезжаем слайдом, и только потом запускаем тяжёлую
+                        // подготовку трека, чтобы она не съедала кадры анимации.
+                        outgoingState = currentState
+                        confirmedCover = if (plan.previous) currentPreviousCover.value else currentNextCover.value
+                        val destination = if (plan.previous) 1f else -1f
+                        animateSwipe(destination) {
+                            if (commitSwipe(plan)) {
+                                slideFinished = true
+                            } else {
+                                outgoingState = null
+                                confirmedCover = null
+                                animateSwipe(0f) { swipePlan = null }
+                            }
+                        }
+                    } else {
+                        cancelSwipe()
+                    }
                 }
-                settle()
             },
-            onDragCancel = { settle() }
+            onDragCancel = { if (swipeInProgress) cancelSwipe() },
         )
     }
 
@@ -477,234 +551,350 @@ fun MobileFullPlayerSheet(
         modifier = modifier
             .fillMaxSize()
             .then(trackSwipeModifier)
+            .then(dismissDragModifier)
             .offset { IntOffset(0, (dragOffsetY + animatedOffsetY.value).roundToInt()) },
-        color = MaterialTheme.colorScheme.surface
+        color = MaterialTheme.colorScheme.background
     ) {
         BoxWithConstraints(
-            modifier = Modifier.fillMaxSize().appWallpaper(),
+            modifier = Modifier.fillMaxSize().clipToBounds().appWallpaper(),
         ) {
-            val isNarrow = maxWidth < 360.dp
-            val isVeryNarrow = maxWidth < 300.dp
-            val horizontalPadding = when {
-                isVeryNarrow -> 10.dp
-                isNarrow -> 16.dp
-                else -> 24.dp
-            }
-
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer { translationX = trackDragOffsetX.floatValue }
-                    .statusBarsPadding()
-                    .navigationBarsPadding()
-                    .padding(horizontal = horizontalPadding)
-                    .padding(top = 8.dp, bottom = 16.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.SpaceBetween
-            ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .then(dismissDragModifier),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
+            AppStyleBackdrop()
+            val widthPx = constraints.maxWidth.toFloat()
+            val pageWidth = maxWidth
+            val visiblePlan = swipePlan
+            if (visiblePlan != null) {
+                val cover = when {
+                    outgoingState != null -> confirmedCover
+                    visiblePlan.previous -> previousCover.value
+                    visiblePlan == nextSwipe -> nextCover.value
+                    else -> null
+                }
+                val track = visiblePlan.track
+                val previewState = state.forSwipePreview(track)
+                val previewActions = remember(
+                    actions.onConfigClick != null,
+                    actions.onOpenWaveThemes != null,
+                    actions.onResetWave != null,
+                    track != null && !previewState.isLocalTrack,
+                ) {
+                    PlayerActions(
+                        onConfigClick = previewAction(actions.onConfigClick != null),
+                        onOpenWaveThemes = previewAction(actions.onOpenWaveThemes != null),
+                        onResetWave = previewAction(actions.onResetWave != null),
+                        onToggleFavorite = previewAction(track != null && !previewState.isLocalTrack),
+                        onManageTrackRemoval = inertPreviewAction,
+                        onSaveOrManageTrack = inertPreviewAction,
+                        onAddToPlaylist = inertPreviewAction,
+                    )
+                }
                 Box(
-                    modifier = Modifier
-                        .padding(top = 4.dp, bottom = 12.dp)
-                        .size(width = 40.dp, height = 4.5.dp)
-                        .background(
-                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
-                            CircleShape
-                        )
-                )
+                    Modifier.fillMaxSize()
+                        .graphicsLayer {
+                            translationX = (trackSwipeFraction.floatValue + if (visiblePlan.previous) -1f else 1f) * widthPx
+                        }
+                        .clearAndSetSemantics { hideFromAccessibility() }
+                        .focusProperties { canFocus = false },
+                ) {
+                    MobileFullPlayerPage(
+                        state = previewState,
+                        actions = previewActions,
+                        onDismiss = {},
+                        maxWidth = pageWidth,
+                        swipePreviewCover = { modifier ->
+                            TrackSwipeCover(cover, isWaitingForTrack = track == null, modifier = modifier)
+                        },
+                    )
+                    Box(Modifier.matchParentSize().pointerInput(Unit) {
+                        awaitPointerEventScope {
+                            while (true) awaitPointerEvent().changes.forEach { it.consume() }
+                        }
+                    })
+                }
+            }
+            MobileFullPlayerPage(
+                state = outgoingState ?: state,
+                actions = actions,
+                onDismiss = onDismiss,
+                maxWidth = pageWidth,
+                modifier = Modifier.graphicsLayer { translationX = trackSwipeFraction.floatValue * widthPx },
+                controlModifier = controlModifier,
+            )
+        }
+    }
+}
+
+private val inertPreviewAction: () -> Unit = {}
+private fun previewAction(visible: Boolean): (() -> Unit)? = inertPreviewAction.takeIf { visible }
+
+private fun PlayerUiState.forSwipePreview(track: FullTrackInfo?): PlayerUiState {
+    val localTrack = track?.id?.startsWith("local:") == true
+    return copy(
+        trackTitle = track?.title ?: "Загружаем следующий трек",
+        artistName = track?.artists?.joinToString { it.name }.orEmpty(),
+        trackArtists = track?.artists.orEmpty(),
+        trackId = track?.id,
+        coverUri = track?.coverUri,
+        durationMs = track?.durationMs ?: 0L,
+        currentPositionMs = 0L,
+        bitrate = null,
+        isNextLoading = false,
+        isPrevLoading = false,
+        isPlayLoading = false,
+        isSavingToDisk = false,
+        isSharing = false,
+        isFavorite = false,
+        isDisliked = false,
+        playlistCount = 0,
+        isSavedToDisk = localTrack,
+        isLocalTrack = localTrack,
+        hasTrackCandidate = track != null,
+        canSaveTrack = track != null && !localTrack,
+    )
+}
+
+@Composable
+private fun MobileFullPlayerPage(
+    state: PlayerUiState,
+    actions: PlayerActions,
+    onDismiss: () -> Unit,
+    maxWidth: Dp,
+    modifier: Modifier = Modifier,
+    controlModifier: Modifier = Modifier,
+    swipePreviewCover: (@Composable (Modifier) -> Unit)? = null,
+) {
+    val isNarrow = maxWidth < 360.dp
+    val horizontalPadding = when {
+        maxWidth < 300.dp -> 10.dp
+        isNarrow -> 16.dp
+        else -> 24.dp
+    }
+    val isPreview = swipePreviewCover != null
+
+    Column(
+        modifier = Modifier.fillMaxSize().then(modifier)
+            .statusBarsPadding().navigationBarsPadding()
+            .padding(horizontal = horizontalPadding)
+            .padding(top = 8.dp, bottom = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Box(
+                modifier = Modifier
+                    .padding(top = 4.dp, bottom = 12.dp)
+                    .size(width = 40.dp, height = 4.5.dp)
+                    .background(
+                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
+                        CircleShape
+                    )
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(44.dp).then(controlModifier)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.KeyboardArrowDown,
+                        contentDescription = "Свернуть плеер",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(32.dp)
+                    )
+                }
 
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f, fill = false)
                 ) {
-                    IconButton(
-                        onClick = onDismiss,
-                        modifier = Modifier.size(44.dp).then(controlModifier)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.KeyboardArrowDown,
-                            contentDescription = "Свернуть плеер",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(32.dp)
-                        )
+                    val labelModifier = if (state.isWave && actions.onOpenWaveThemes != null) {
+                        Modifier.weight(1f, fill = false)
+                            .clip(RoundedCornerShape(8.dp))
+                            .then(controlModifier)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = { actions.onOpenWaveThemes.invoke() }
+                            )
+                            .pointerHoverIcon(PointerIcon.Hand)
+                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                    } else {
+                        Modifier.weight(1f, fill = false)
                     }
-
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier.weight(1f, fill = false)
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = labelModifier
                     ) {
-                        val labelModifier = if (state.isWave && actions.onOpenWaveThemes != null) {
-                            Modifier.weight(1f, fill = false)
-                                .clip(RoundedCornerShape(8.dp))
+                        if (state.isThematicWave) {
+                            Icon(
+                                imageVector = Icons.Filled.Waves,
+                                contentDescription = "Моя Волна",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                        FullPlayerContextLabel(
+                            state = state,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                    }
+                    if (state.isThematicWave && actions.onResetWave != null) {
+                        Box(
+                            modifier = Modifier
+                                .size(22.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.18f))
                                 .then(controlModifier)
                                 .clickable(
                                     interactionSource = remember { MutableInteractionSource() },
                                     indication = null,
-                                    onClick = { actions.onOpenWaveThemes.invoke() }
+                                    onClick = { actions.onResetWave.invoke() }
                                 )
-                                .pointerHoverIcon(PointerIcon.Hand)
-                                .padding(horizontal = 4.dp, vertical = 2.dp)
-                        } else {
-                            Modifier.weight(1f, fill = false)
-                        }
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            modifier = labelModifier
+                                .pointerHoverIcon(PointerIcon.Hand),
+                            contentAlignment = Alignment.Center
                         ) {
-                            if (state.isThematicWave) {
-                                Icon(
-                                    imageVector = Icons.Filled.Waves,
-                                    contentDescription = "Моя Волна",
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(15.dp)
-                                )
-                            }
-                            FullPlayerContextLabel(
-                                state = state,
-                                modifier = Modifier.weight(1f, fill = false)
+                            Icon(
+                                imageVector = Icons.Filled.Close,
+                                contentDescription = "Сбросить к обычной волне",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(13.dp)
                             )
                         }
-                        if (state.isThematicWave && actions.onResetWave != null) {
-                            Box(
-                                modifier = Modifier
-                                    .size(22.dp)
-                                    .clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.18f))
-                                    .then(controlModifier)
-                                    .clickable(
-                                        interactionSource = remember { MutableInteractionSource() },
-                                        indication = null,
-                                        onClick = { actions.onResetWave.invoke() }
-                                    )
-                                    .pointerHoverIcon(PointerIcon.Hand),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Close,
-                                    contentDescription = "Сбросить к обычной волне",
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(13.dp)
-                                )
-                            }
-                        }
-                    }
-
-                    if (actions.onConfigClick != null) {
-                        IconButton(
-                            onClick = { actions.onConfigClick.invoke() },
-                            modifier = Modifier.size(44.dp).then(controlModifier)
-                        ) {
-                            FullPlayerSettingsIcon()
-                        }
-                    } else {
-                        Spacer(modifier = Modifier.size(44.dp))
                     }
                 }
-            }
 
+                if (actions.onConfigClick != null) {
+                    IconButton(
+                        onClick = { actions.onConfigClick.invoke() },
+                        modifier = Modifier.size(44.dp).then(controlModifier)
+                    ) {
+                        FullPlayerSettingsIcon()
+                    }
+                } else {
+                    Spacer(modifier = Modifier.size(44.dp))
+                }
+            }
+        }
+
+        val coverModifier = Modifier.weight(1f, fill = false)
+            .padding(vertical = 14.dp)
+            .aspectRatio(1f)
+            .fillMaxWidth(0.80f)
+        if (swipePreviewCover != null) {
+            swipePreviewCover(coverModifier)
+        } else {
             AnimatedPlayerCover(
                 state = state,
-                modifier = Modifier
-                    .weight(1f, fill = false)
-                    .padding(vertical = 14.dp)
-                    .aspectRatio(1f)
-                    .fillMaxWidth(0.80f)
-                    .then(dismissDragModifier),
-                onCoverClick = actions.onPlayPause,
-                onOpenEqualizer = actions.onOpenEqualizer,
-                spectrumModifier = if (actions.onOpenEqualizer != null) controlModifier else Modifier,
+                modifier = coverModifier,
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            FullPlayerTrackInfo(
+                state = state,
+                modifier = Modifier.weight(1f).padding(end = 12.dp),
+                onOpenArtist = actions.onOpenArtist,
+                controlModifier = controlModifier,
+                animateTitle = !isPreview,
             )
 
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                FullPlayerTrackInfo(
-                    state = state,
-                    modifier = Modifier.weight(1f).padding(end = 12.dp),
-                    onOpenArtist = actions.onOpenArtist,
-                    controlModifier = controlModifier,
-                    animateTitle = true,
+            actions.onToggleFavorite?.let { toggleFavorite ->
+                FavoriteButton(
+                    isFavorite = state.isFavorite,
+                    modifier = controlModifier,
+                    size = 48.dp,
+                    onClick = toggleFavorite,
                 )
+            }
+        }
 
-                actions.onToggleFavorite?.let { toggleFavorite ->
-                    FavoriteButton(
-                        isFavorite = state.isFavorite,
-                        modifier = controlModifier,
-                        size = 48.dp,
-                        onClick = toggleFavorite,
-                    )
-                }
+        FullPlayerTimeline(
+            state = state,
+            onSeek = actions.onSeek,
+            modifier = Modifier.padding(top = 10.dp).then(controlModifier),
+        )
+
+        val playButtonSize = if (isNarrow) 58.dp else 68.dp
+        val skipButtonSize = if (isNarrow) 44.dp else 52.dp
+        val sideSlotButtonSize = if (isNarrow) 38.dp else 44.dp
+        val sideSlotIconSize = if (isNarrow) 20.dp else 24.dp
+        val controlsSpacing = if (isNarrow) 8.dp else 16.dp
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = if (isNarrow) 4.dp else 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            // 1. Левый слот (Перемешать) - симметричен правому слоту
+            Box(
+                modifier = Modifier.weight(1f),
+                contentAlignment = Alignment.Center
+            ) {
+                PlayerShuffleButton(
+                    state = state,
+                    onToggle = actions.onToggleShuffle,
+                    modifier = controlModifier,
+                    size = sideSlotButtonSize,
+                    iconSize = sideSlotIconSize,
+                )
             }
 
-            FullPlayerTimeline(
-                state = state,
-                onSeek = actions.onSeek,
-                modifier = Modifier.padding(top = 10.dp),
+            // 2. ЦЕНТРАЛЬНЫЙ БЛОК: Предыдущий + Play/Pause + Следующий (ВСЕГДА СТРОГО ПО ЦЕНТРУ ЭКРАНА)
+            PlayerTransportControls(
+                state, actions, skipButtonSize, playButtonSize, controlsSpacing, controlModifier,
             )
 
-            val playButtonSize = if (isNarrow) 58.dp else 68.dp
-            val skipButtonSize = if (isNarrow) 44.dp else 52.dp
-            val sideSlotButtonSize = if (isNarrow) 38.dp else 44.dp
-            val controlsSpacing = if (isNarrow) 8.dp else 16.dp
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = if (isNarrow) 4.dp else 10.dp),
-                verticalAlignment = Alignment.CenterVertically
+            Box(
+                modifier = Modifier.weight(1f),
+                contentAlignment = Alignment.Center
             ) {
-                // 1. Левый слот (Перемешать) - симметричен правому слоту
-                Box(
-                    modifier = Modifier.weight(1f),
-                    contentAlignment = Alignment.Center
-                ) {
-                    PlayerShuffleButton(
-                        state = state,
-                        onToggle = actions.onToggleShuffle,
-                        modifier = controlModifier,
-                        size = sideSlotButtonSize,
-                        iconSize = if (isNarrow) 20.dp else 24.dp,
-                    )
-                }
-
-                // 2. ЦЕНТРАЛЬНЫЙ БЛОК: Предыдущий + Play/Pause + Следующий (ВСЕГДА СТРОГО ПО ЦЕНТРУ ЭКРАНА)
-                PlayerTransportControls(
-                    state, actions, skipButtonSize, playButtonSize, controlsSpacing, controlModifier,
-                )
-
-                Box(
-                    modifier = Modifier.weight(1f),
-                    contentAlignment = Alignment.Center
-                ) {
+                if (isPreview) {
+                    val icon = when {
+                        state.volume <= 0.001f -> Icons.AutoMirrored.Filled.VolumeMute
+                        state.volume < 0.5f -> Icons.AutoMirrored.Filled.VolumeDown
+                        else -> Icons.AutoMirrored.Filled.VolumeUp
+                    }
+                    Box(
+                        modifier = Modifier.size(sideSlotButtonSize),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        VolumeButtonIcon(
+                            icon, "Громкость", MaterialTheme.colorScheme.onSurfaceVariant,
+                            sideSlotButtonSize, shuffleIconSize = sideSlotIconSize,
+                        )
+                    }
+                } else {
                     DesktopVolumeControl(
                         volume = state.volume,
                         onVolumeChange = actions.onVolumeChange,
                         modifier = controlModifier,
                         buttonSize = sideSlotButtonSize,
-                        bottomPlayerPadding = 0.dp
+                        bottomPlayerPadding = 0.dp,
+                        shuffleIconSize = sideSlotIconSize,
                     )
                 }
             }
-
-            FullPlayerAuxiliaryControls(
-                state = state,
-                actions = actions,
-                isNarrow = isNarrow,
-                controlModifier = controlModifier,
-                onQueueOpened = onDismiss,
-            )
-
         }
+
+        FullPlayerAuxiliaryControls(
+            state = state,
+            actions = actions,
+            isNarrow = isNarrow,
+            controlModifier = controlModifier,
+            onQueueOpened = onDismiss,
+        )
     }
-}
 }

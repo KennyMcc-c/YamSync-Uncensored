@@ -138,9 +138,9 @@ fun AddToPlaylistDialog(
             }
 
             Card(
-                shape = RoundedCornerShape(16.dp),
+                shape = LocalAppStyle.current.cardShape,
                 colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surface
+                    containerColor = appCardColor()
                 ),
                 elevation = CardDefaults.cardElevation(8.dp),
                 modifier = Modifier
@@ -252,7 +252,7 @@ fun AddToPlaylistDialog(
                     selectedTabIndex = selectedTab,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp)),
+                        .clip(LocalAppStyle.current.cardShape),
                     containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
                 ) {
                     tabs.forEachIndexed { index, title ->
@@ -296,7 +296,7 @@ fun AddToPlaylistDialog(
                                 placeholder = { Text("Название плейлиста") },
                                 singleLine = true,
                                 modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(10.dp)
+                                shape = LocalAppStyle.current.buttonShape
                             )
                             IconButton(
                                 onClick = {
@@ -343,7 +343,7 @@ fun AddToPlaylistDialog(
                                 val isAlreadyIn = viewModel.isTrackInLocalPlaylist(playlist, track)
 
                                 Surface(
-                                    shape = RoundedCornerShape(10.dp),
+                                    shape = LocalAppStyle.current.buttonShape,
                                     color = if (isAlreadyIn) {
                                         MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.3f)
                                     } else {
@@ -465,7 +465,7 @@ fun AddToPlaylistDialog(
                                 singleLine = true,
                                 enabled = !isActionInProgress,
                                 modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(10.dp)
+                                shape = LocalAppStyle.current.buttonShape
                             )
                             if (isActionInProgress) {
                                 CircularProgressIndicator(
@@ -558,7 +558,7 @@ fun AddToPlaylistDialog(
                                     }
 
                                     Surface(
-                                        shape = RoundedCornerShape(10.dp),
+                                        shape = LocalAppStyle.current.buttonShape,
                                         color = if (isAlreadyIn) {
                                             MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.3f)
                                         } else {
@@ -692,7 +692,7 @@ fun AddToPlaylistDialog(
                         verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
                         Surface(
-                            shape = RoundedCornerShape(12.dp),
+                            shape = LocalAppStyle.current.buttonShape,
                             color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.2f),
                             modifier = Modifier.fillMaxWidth()
                         ) {
@@ -724,7 +724,7 @@ fun AddToPlaylistDialog(
                         }
 
                         Surface(
-                            shape = RoundedCornerShape(12.dp),
+                            shape = LocalAppStyle.current.buttonShape,
                             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
                             modifier = Modifier.fillMaxWidth()
                         ) {
@@ -765,7 +765,7 @@ fun AddToPlaylistDialog(
                                 .fillMaxWidth()
                                 .height(48.dp)
                                 .pointerHoverIcon(PointerIcon.Hand),
-                            shape = RoundedCornerShape(12.dp)
+                            shape = LocalAppStyle.current.buttonShape
                         ) {
                             if (isSavingToFile) {
                                 CircularProgressIndicator(
@@ -804,7 +804,7 @@ private fun QueueActionRow(
 
     Row(
         modifier = modifier
-            .clip(RoundedCornerShape(12.dp))
+            .clip(LocalAppStyle.current.cardShape)
             .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
             .then(background)
             .clickable(role = Role.Button, onClick = onClick)
@@ -850,7 +850,7 @@ private fun PlaylistSectionHeader(title: String, enabled: Boolean = true, onCrea
             onClick = onCreate,
             enabled = enabled,
             modifier = Modifier.size(36.dp).pointerHoverIcon(PointerIcon.Hand),
-            shape = RoundedCornerShape(10.dp)
+            shape = LocalAppStyle.current.buttonShape
         ) {
             Icon(Icons.Filled.Add, contentDescription = "Создать плейлист", modifier = Modifier.size(20.dp))
         }

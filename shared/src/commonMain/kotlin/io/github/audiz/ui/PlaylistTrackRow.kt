@@ -2,16 +2,21 @@ package io.github.audiz.ui
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
+import androidx.compose.material.icons.automirrored.filled.PlaylistAddCheck
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.Album
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Person
@@ -43,6 +48,31 @@ import io.github.audiz.DispatcherIO
 import io.github.audiz.inspectLocalAudioFile
 import kotlinx.coroutines.withContext
 
+internal val LocalLikedTrackIds = compositionLocalOf<Set<String>> { emptySet() }
+internal val LocalPlaylistTrackKeys = compositionLocalOf<Set<String>> { emptySet() }
+internal val LocalToggleTrackLike = compositionLocalOf<((FullTrackInfo) -> Unit)?> { null }
+
+internal fun isTrackLikedInSet(track: FullTrackInfo, likedIds: Set<String>): Boolean {
+    if (likedIds.isEmpty()) return false
+    val cleanId = track.id.removePrefix("local:").substringBefore(":")
+    if (cleanId in likedIds || track.id in likedIds) return true
+    val realId = track.realId?.takeIf { it.isNotBlank() } ?: return false
+    val cleanRealId = realId.removePrefix("local:").substringBefore(":")
+    return cleanRealId in likedIds || realId in likedIds
+}
+
+internal fun isTrackInPlaylistKeys(track: FullTrackInfo, playlistKeys: Set<String>): Boolean {
+    if (playlistKeys.isEmpty()) return false
+    val normalizedId = track.id.replace('\\', '/')
+    val cleanId = normalizedId.removePrefix("local:").substringBefore(":")
+    val cleanPathFromId = normalizedId.removePrefix("local:")
+    if (normalizedId in playlistKeys || cleanId in playlistKeys || cleanPathFromId in playlistKeys) return true
+    val realId = track.realId?.takeIf { it.isNotBlank() }?.replace('\\', '/') ?: return false
+    val cleanRealId = realId.removePrefix("local:").substringBefore(":")
+    val cleanPathFromReal = realId.removePrefix("local:")
+    return realId in playlistKeys || cleanRealId in playlistKeys || cleanPathFromReal in playlistKeys
+}
+
 @Composable
 internal fun LazyListState.rememberVisiblePlaylistTrackIndices(): State<Set<Int>> = remember(this) {
     derivedStateOf { layoutInfo.visibleItemsInfo.mapTo(hashSetOf()) { it.index } }
@@ -66,21 +96,41 @@ internal fun PlaylistTrackRow(
     extraMenuItems: (@Composable (dismiss: () -> Unit) -> Unit)? = null,
     onAlbumClick: ((albumId: Long, albumTitle: String) -> Unit)? = null,
     onDownload: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+    leadingContent: (@Composable () -> Unit)? = null,
+    trailingContent: (@Composable () -> Unit)? = null,
+    bottomContent: (@Composable () -> Unit)? = null,
+    isLiked: Boolean = isTrackLikedInSet(track, LocalLikedTrackIds.current),
+    isInPlaylist: Boolean = isTrackInPlaylistKeys(track, LocalPlaylistTrackKeys.current),
+    onToggleLike: (() -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
+    val tokens = LocalAppStyle.current
     val corner = 14.dp
-    val shape = RoundedCornerShape(
-        topStart = if (isFirst) corner else 0.dp,
-        topEnd = if (isFirst) corner else 0.dp,
-        bottomStart = if (isLast) corner else 0.dp,
-        bottomEnd = if (isLast) corner else 0.dp,
-    )
+    val shape = if (tokens.style == AppInterfaceStyle.ORIGINAL) {
+        RoundedCornerShape(
+            topStart = if (isFirst) corner else 0.dp,
+            topEnd = if (isFirst) corner else 0.dp,
+            bottomStart = if (isLast) corner else 0.dp,
+            bottomEnd = if (isLast) corner else 0.dp,
+        )
+    } else {
+        tokens.cardShape
+    }
     val title = track.title.ifBlank { "Без названия" }
     val album = track.albums.firstOrNull()?.title.orEmpty()
     val showVersions = LocalShowVersions.current
     var showFileProperties by remember(track.id) { mutableStateOf(false) }
     val localFilePath = track.realId?.takeIf(::isLocalTrackId) ?: track.id.takeIf(::isLocalTrackId)
     val albumId = track.albums.firstOrNull()?.id?.takeIf { it > 0L }
+    val toggleLikeFromLocal = LocalToggleTrackLike.current
+    val canLikeTrack = !isLocalTrackId(track.id) ||
+        (track.realId != null && !isLocalTrackId(track.realId))
+    val resolvedToggleLike = onToggleLike ?: if (canLikeTrack && toggleLikeFromLocal != null) {
+        { toggleLikeFromLocal(track) }
+    } else {
+        null
+    }
 
     val playbackModifier = if (onActivate == null) Modifier else Modifier
         .clickable(
@@ -91,18 +141,44 @@ internal fun PlaylistTrackRow(
         .pointerHoverIcon(PointerIcon.Hand)
 
     Column(
-        modifier = Modifier.fillMaxWidth().clip(shape).background(wallpaperPanelColor(colors.surfaceContainerHigh))
+        modifier = modifier.fillMaxWidth()
+            .clip(shape)
+            .background(
+                if (tokens.style == AppInterfaceStyle.ORIGINAL) {
+                    wallpaperPanelColor(colors.surfaceContainerHigh)
+                } else appCardColor()
+            )
+            .then(
+                if (tokens.style == AppInterfaceStyle.ORIGINAL) Modifier
+                else Modifier.border(
+                    tokens.cardBorderWidth,
+                    colors.primary.copy(alpha = tokens.cardBorderAlpha),
+                    shape,
+                )
+            )
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(if (isActive) colors.primary.copy(alpha = 0.10f) else Color.Transparent)
                 .then(playbackModifier)
-                .padding(start = 12.dp, end = 2.dp, top = 8.dp, bottom = 8.dp)
-                .heightIn(min = 54.dp),
+                .padding(
+                    start = 12.dp,
+                    end = 2.dp,
+                    top = if (tokens.compactRows) 5.dp else 8.dp,
+                    bottom = if (tokens.compactRows) 5.dp else 8.dp,
+                )
+                .heightIn(min = if (tokens.compactRows) 48.dp else 54.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            PlaylistTrackThumbnail(track, loadThumbnail, displaySize = if (narrow) 44.dp else 52.dp)
+            leadingContent?.invoke()
+            PlaylistTrackThumbnail(
+                track = track,
+                loadThumbnail = loadThumbnail,
+                displaySize = if (narrow) 44.dp else 52.dp,
+                isLiked = isLiked,
+                isInPlaylist = isInPlaylist,
+            )
             Spacer(Modifier.width(if (narrow) 8.dp else 10.dp))
             Layout(
                 modifier = Modifier.weight(1f),
@@ -181,6 +257,8 @@ internal fun PlaylistTrackRow(
                             },
                             onDownload = if (isLocalTrackId(track.id)) null else onDownload,
                             onShowProperties = localFilePath?.let { { showFileProperties = true } },
+                            isLiked = isLiked,
+                            onToggleLike = resolvedToggleLike,
                         )
                     }
                 },
@@ -209,12 +287,16 @@ internal fun PlaylistTrackRow(
                     controls.placeRelative(width - controls.width, controlsTop)
                 }
             }
+            trailingContent?.invoke()
         }
-        if (!isLast) {
+        bottomContent?.invoke()
+        if (!isLast && tokens.style == AppInterfaceStyle.ORIGINAL) {
             HorizontalDivider(
                 modifier = Modifier.padding(horizontal = 12.dp),
                 color = colors.outlineVariant.copy(alpha = 0.55f),
             )
+        } else if (!isLast) {
+            Spacer(Modifier.height(if (tokens.compactRows) 3.dp else 6.dp))
         }
     }
 
@@ -276,7 +358,13 @@ private fun LocalAudioPropertiesDialog(path: String, onDismiss: () -> Unit) {
 }
 
 @Composable
-private fun PlaylistTrackThumbnail(track: FullTrackInfo, loadThumbnail: Boolean, displaySize: Dp) {
+private fun PlaylistTrackThumbnail(
+    track: FullTrackInfo,
+    loadThumbnail: Boolean,
+    displaySize: Dp,
+    isLiked: Boolean,
+    isInPlaylist: Boolean,
+) {
     val thumbnailSize = if (with(LocalDensity.current) { displaySize.roundToPx() } <= 120) 120 else 200
     val coverUri = track.coverUri?.takeIf { it.isNotBlank() }
         ?: track.realId?.takeIf(::isLocalTrackId)
@@ -292,7 +380,7 @@ private fun PlaylistTrackThumbnail(track: FullTrackInfo, loadThumbnail: Boolean,
     Box(
         modifier = Modifier
             .size(displaySize)
-            .clip(RoundedCornerShape(8.dp))
+            .clip(LocalAppStyle.current.coverShape)
             .background(MaterialTheme.colorScheme.surfaceContainerHighest),
         contentAlignment = Alignment.Center,
     ) {
@@ -307,6 +395,34 @@ private fun PlaylistTrackThumbnail(track: FullTrackInfo, loadThumbnail: Boolean,
         } else {
             ContentTypeIcon(ContentType.ALBUM, modifier = Modifier.size(22.dp))
         }
+        if (isLiked) {
+            Box(
+                modifier = Modifier.align(Alignment.TopEnd).padding(3.dp).size(20.dp)
+                    .background(Color.Black.copy(alpha = 0.46f), CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    Icons.Filled.Favorite,
+                    contentDescription = "В любимых",
+                    tint = Color(0xFFFF5B68),
+                    modifier = Modifier.size(13.dp),
+                )
+            }
+        }
+        if (isInPlaylist) {
+            Box(
+                modifier = Modifier.align(Alignment.BottomEnd).padding(3.dp).size(20.dp)
+                    .background(Color.Black.copy(alpha = 0.46f), CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    Icons.AutoMirrored.Filled.PlaylistAddCheck,
+                    contentDescription = "В плейлисте",
+                    tint = Color.White,
+                    modifier = Modifier.size(13.dp),
+                )
+            }
+        }
     }
 }
 
@@ -319,9 +435,12 @@ private fun PlaylistTrackMenu(
     onChooseSource: (() -> Unit)? = null,
     onDownload: (() -> Unit)? = null,
     onShowProperties: (() -> Unit)? = null,
+    isLiked: Boolean = false,
+    onToggleLike: (() -> Unit)? = null,
 ) {
     if (onAddToPlaylist == null && onQueue == null && onRemove == null &&
-        extraMenuItems == null && onChooseSource == null && onDownload == null && onShowProperties == null) return
+        extraMenuItems == null && onChooseSource == null && onDownload == null &&
+        onShowProperties == null && onToggleLike == null) return
 
     var expanded by remember { mutableStateOf(false) }
     Box {
@@ -354,6 +473,19 @@ private fun PlaylistTrackMenu(
                     text = { Text("Свойства файла", maxLines = 1) },
                     leadingIcon = { Icon(Icons.Filled.Info, contentDescription = null) },
                     onClick = { expanded = false; onShowProperties() },
+                    modifier = Modifier.pointerHoverIcon(PointerIcon.Hand),
+                )
+            }
+            if (onToggleLike != null) {
+                DropdownMenuItem(
+                    text = { Text(if (isLiked) "Убрать из любимых" else "Добавить в любимые", maxLines = 1) },
+                    leadingIcon = {
+                        Icon(
+                            if (isLiked) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
+                            contentDescription = null,
+                        )
+                    },
+                    onClick = { expanded = false; onToggleLike() },
                     modifier = Modifier.pointerHoverIcon(PointerIcon.Hand),
                 )
             }

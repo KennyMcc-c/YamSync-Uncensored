@@ -1,13 +1,19 @@
 package io.github.audiz.ui
 
 import androidx.compose.material3.ColorScheme
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 enum class AppAccentColor(
     val key: String,
     val title: String,
+    val dativeTitle: String,
     val previewColor: Color,
     val primaryDark: Color,
     val onPrimaryDark: Color,
@@ -21,6 +27,7 @@ enum class AppAccentColor(
     PURPLE(
         key = "purple",
         title = "Фиолетовый",
+        dativeTitle = "фиолетовому",
         previewColor = Color(0xFFD0BCFF),
         primaryDark = Color(0xFFD0BCFF),
         onPrimaryDark = Color(0xFF381E72),
@@ -34,6 +41,7 @@ enum class AppAccentColor(
     INDIGO(
         key = "indigo",
         title = "Индиго",
+        dativeTitle = "индиго",
         previewColor = Color(0xFF818CF8),
         primaryDark = Color(0xFF818CF8),
         onPrimaryDark = Color(0xFF1E1B4B),
@@ -47,6 +55,7 @@ enum class AppAccentColor(
     CYAN(
         key = "cyan",
         title = "Лазурный",
+        dativeTitle = "лазурному",
         previewColor = Color(0xFF38BDF8),
         primaryDark = Color(0xFF38BDF8),
         onPrimaryDark = Color(0xFF00354A),
@@ -60,6 +69,7 @@ enum class AppAccentColor(
     TEAL(
         key = "teal",
         title = "Бирюзовый",
+        dativeTitle = "бирюзовому",
         previewColor = Color(0xFF2DD4BF),
         primaryDark = Color(0xFF2DD4BF),
         onPrimaryDark = Color(0xFF042F2E),
@@ -73,6 +83,7 @@ enum class AppAccentColor(
     EMERALD(
         key = "emerald",
         title = "Изумруд",
+        dativeTitle = "изумруду",
         previewColor = Color(0xFF2DD881),
         primaryDark = Color(0xFF2DD881),
         onPrimaryDark = Color(0xFF00381E),
@@ -86,6 +97,7 @@ enum class AppAccentColor(
     LIME(
         key = "lime",
         title = "Лайм",
+        dativeTitle = "лайму",
         previewColor = Color(0xFFA3E635),
         primaryDark = Color(0xFFA3E635),
         onPrimaryDark = Color(0xFF1A2E05),
@@ -99,6 +111,7 @@ enum class AppAccentColor(
     YANDEX(
         key = "yandex",
         title = "Жёлтый",
+        dativeTitle = "жёлтому",
         previewColor = Color(0xFFFFCC00),
         primaryDark = Color(0xFFFFCC00),
         onPrimaryDark = Color(0xFF241A00),
@@ -112,6 +125,7 @@ enum class AppAccentColor(
     ORANGE(
         key = "orange",
         title = "Оранжевый",
+        dativeTitle = "оранжевому",
         previewColor = Color(0xFFFB923C),
         primaryDark = Color(0xFFFB923C),
         onPrimaryDark = Color(0xFF4E1D00),
@@ -125,6 +139,7 @@ enum class AppAccentColor(
     CORAL(
         key = "coral",
         title = "Коралл",
+        dativeTitle = "кораллу",
         previewColor = Color(0xFFFB7185),
         primaryDark = Color(0xFFFB7185),
         onPrimaryDark = Color(0xFF4C0018),
@@ -138,6 +153,7 @@ enum class AppAccentColor(
     PINK(
         key = "pink",
         title = "Розовый",
+        dativeTitle = "розовому",
         previewColor = Color(0xFFF472B6),
         primaryDark = Color(0xFFF472B6),
         onPrimaryDark = Color(0xFF500724),
@@ -151,6 +167,7 @@ enum class AppAccentColor(
     FUCHSIA(
         key = "fuchsia",
         title = "Пурпурный",
+        dativeTitle = "пурпурному",
         previewColor = Color(0xFFE879F9),
         primaryDark = Color(0xFFE879F9),
         onPrimaryDark = Color(0xFF4A044E),
@@ -164,6 +181,7 @@ enum class AppAccentColor(
     SILVER(
         key = "silver",
         title = "Серебро",
+        dativeTitle = "серебру",
         previewColor = Color(0xFF94A3B8),
         primaryDark = Color(0xFF94A3B8),
         onPrimaryDark = Color(0xFF0F172A),
@@ -184,9 +202,227 @@ enum class AppAccentColor(
     }
 }
 
-fun buildAppColorScheme(isDark: Boolean, accent: AppAccentColor): ColorScheme {
+/** Максимальная доля смешивания с чёрным/белым на краях полосы яркости. */
+private const val MAX_SHADE_MIX = 0.6f
+
+/** Максимальная доля сдвига хроматического акцента к соседнему оттенку в палитре. */
+private const val MAX_TONE_MIX = 0.85f
+
+/** Максимальная доля подкрашивания «Серебра» к холодному или тёплому тону. */
+private const val MAX_SILVER_TONE_MIX = 0.30f
+
+private val chromaticAccents: List<AppAccentColor> by lazy {
+    AppAccentColor.entries.filter { it != AppAccentColor.SILVER }
+}
+
+private fun AppAccentColor.toneTarget(tone: Float): AppAccentColor {
+    if (this == AppAccentColor.SILVER) {
+        return if (tone < 0f) AppAccentColor.CYAN else AppAccentColor.ORANGE
+    }
+    val list = chromaticAccents
+    val index = list.indexOf(this).coerceAtLeast(0)
+    val step = if (tone < 0f) -1 else 1
+    return list[(index + step + list.size) % list.size]
+}
+
+private fun AppAccentColor.toneMixFraction(tone: Float): Float {
+    val maxMix = if (this == AppAccentColor.SILVER) MAX_SILVER_TONE_MIX else MAX_TONE_MIX
+    return abs(tone).coerceIn(0f, 1f) * maxMix
+}
+
+/** Текстовое описание текущего сдвига оттенка для заголовка полосы подстройки. */
+fun AppAccentColor.toneLabel(tone: Float): String {
+    val percent = if (tone.isFinite()) (tone * 100f).roundToInt() else 0
+    if (percent == 0) return "Оттенок · исходный"
+    if (this == AppAccentColor.SILVER) {
+        val dir = if (percent < 0) "Холоднее" else "Теплее"
+        return "$dir · ${abs(percent)}%"
+    }
+    return "Ближе к ${toneTarget(percent.toFloat()).dativeTitle} · ${abs(percent)}%"
+}
+
+private fun Color.toHsv(): Triple<Float, Float, Float> {
+    val max = maxOf(red, green, blue)
+    val min = minOf(red, green, blue)
+    val delta = max - min
+    val hue = when {
+        delta <= 1e-6f -> 0f
+        max == red -> 60f * (((green - blue) / delta) % 6f)
+        max == green -> 60f * (((blue - red) / delta) + 2f)
+        else -> 60f * (((red - green) / delta) + 4f)
+    }.let { if (it < 0f) it + 360f else it }
+    val saturation = if (max <= 1e-6f) 0f else delta / max
+    return Triple(hue, saturation, max)
+}
+
+private fun lerpHsv(from: Color, to: Color, t: Float): Color {
+    if (t <= 0f) return from
+    if (t >= 1f) return to
+    val (h1, s1, v1) = from.toHsv()
+    val (h2, s2, v2) = to.toHsv()
+    val dh = ((h2 - h1 + 540f) % 360f) - 180f
+    val h = ((h1 + t * dh) % 360f).let { raw ->
+        val wrapped = if (raw < 0f) raw + 360f else raw
+        if (wrapped >= 360f) 0f else wrapped
+    }
+    return Color.hsv(
+        hue = h,
+        saturation = (s1 + (s2 - s1) * t).coerceIn(0f, 1f),
+        value = (v1 + (v2 - v1) * t).coerceIn(0f, 1f),
+    )
+}
+
+private fun AppAccentColor.mixToneColor(base: Color, target: Color, tone: Float): Color {
+    if (!tone.isFinite() || abs(tone) < 1e-4f) return base
+    val fraction = toneMixFraction(tone)
+    return if (this == AppAccentColor.SILVER) {
+        lerp(base, target, fraction)
+    } else {
+        lerpHsv(base, target, fraction)
+    }
+}
+
+/** Цвет превью акцента с учётом сдвига оттенка [tone] и яркости [shade]. */
+fun AppAccentColor.previewColorWith(tone: Float, shade: Float): Color {
+    val toned = if (!tone.isFinite() || abs(tone) < 1e-4f) {
+        previewColor
+    } else {
+        mixToneColor(previewColor, toneTarget(tone).previewColor, tone)
+    }
+    return toned.withAccentShade(shade)
+}
+
+/** Основной цвет акцента для темы с учётом сдвига оттенка [tone] и яркости [shade]. */
+fun AppAccentColor.primaryColorWith(isDark: Boolean, tone: Float = 0f, shade: Float = 0f): Color {
+    val base = if (isDark) primaryDark else primaryLight
+    val toned = if (!tone.isFinite() || abs(tone) < 1e-4f) {
+        base
+    } else {
+        val target = toneTarget(tone)
+        mixToneColor(base, if (isDark) target.primaryDark else target.primaryLight, tone)
+    }
+    return toned.withAccentShade(shade)
+}
+
+/**
+ * Делает цвет темнее (shade < 0) или светлее (shade > 0). shade = 0 возвращает исходный цвет без изменений.
+ */
+fun Color.withAccentShade(shade: Float): Color {
+    if (!shade.isFinite() || abs(shade) < 1e-4f) return this
+    val amount = shade.coerceIn(-1f, 1f)
+    val target = if (amount < 0f) Color.Black else Color.White
+    return lerp(this, target, abs(amount) * MAX_SHADE_MIX)
+}
+
+private fun contrastRatio(a: Color, b: Color): Float {
+    val la = a.luminance()
+    val lb = b.luminance()
+    return (maxOf(la, lb) + 0.05f) / (minOf(la, lb) + 0.05f)
+}
+
+/**
+ * Подбирает цвет текста поверх сдвинутого фона: оставляет исходный, пока его контраст не хуже исходного
+ * (или достаточный), иначе берёт наиболее контрастный из кандидатов.
+ */
+private fun pickOnColor(base: Color, shaded: Color, original: Color, candidateA: Color, candidateB: Color): Color {
+    val required = minOf(3f, contrastRatio(base, original))
+    if (contrastRatio(shaded, original) >= required) return original
+    return listOf(original, candidateA, candidateB).maxBy { contrastRatio(shaded, it) }
+}
+
+enum class AppInterfaceStyle(
+    val key: String,
+    val title: String,
+    val description: String,
+    val previewBackground: Color,
+    val previewPrimary: Color,
+    val previewSecondary: Color,
+) {
+    ORIGINAL("original", "Original", "Привычные формы и ручной акцент", Color(0xFF17151D), Color(0xFFD0BCFF), Color(0xFF4F378B)),
+    AURORA("aurora", "Aurora Glass", "Холодное стекло и северное сияние", Color(0xFF090B17), Color(0xFFB8F3FF), Color(0xFFC9B8FF)),
+    CALM("calm", "Calm Flow", "Мягкие формы и спокойная зелень", Color(0xFFF3F5EE), Color(0xFF527C6D), Color(0xFFA8C9B8)),
+    FOCUS("focus", "Soft Focus", "Тёплый минимализм и компактные строки", Color(0xFFF4F1EC), Color(0xFF6D5F52), Color(0xFFC9BBA9)),
+    AFTERHOURS("afterhours", "Afterhours", "Срезанные углы и лаймовый неон", Color(0xFF090A08), Color(0xFFC8FF52), Color(0xFF30352B)),
+    CASSETTE("cassette", "Cassette Club", "Тёплая плёнка и тактильные карточки", Color(0xFF211711), Color(0xFFFFB86B), Color(0xFF8E5B3D));
+
+    companion object {
+        fun fromKey(value: String?): AppInterfaceStyle = when (value?.lowercase()) {
+            "soft" -> FOCUS
+            "pulse" -> CASSETTE
+            else -> entries.firstOrNull { it.key.equals(value, ignoreCase = true) } ?: ORIGINAL
+        }
+    }
+}
+
+val LocalAppInterfaceStyle = staticCompositionLocalOf { AppInterfaceStyle.ORIGINAL }
+
+fun buildAppColorScheme(
+    isDark: Boolean,
+    accent: AppAccentColor,
+    style: AppInterfaceStyle = AppInterfaceStyle.ORIGINAL,
+    shade: Float = 0f,
+    tone: Float = 0f,
+): ColorScheme {
+    val baseScheme = buildBaseAppColorScheme(isDark, accent, style)
+    val hasTone = tone.isFinite() && abs(tone) >= 1e-4f
+    val hasShade = shade.isFinite() && abs(shade) >= 1e-4f
+    if (!hasTone && !hasShade) return baseScheme
+
+    val tonedScheme = if (!hasTone) {
+        baseScheme
+    } else {
+        val target = accent.toneTarget(tone)
+        val targetScheme = buildBaseAppColorScheme(isDark, target, style)
+        val primary = accent.mixToneColor(baseScheme.primary, targetScheme.primary, tone)
+        val container = accent.mixToneColor(baseScheme.primaryContainer, targetScheme.primaryContainer, tone)
+        val mix = accent.toneMixFraction(tone)
+        baseScheme.copy(
+            primary = primary,
+            onPrimary = pickOnColor(
+                baseScheme.primary,
+                primary,
+                lerp(baseScheme.onPrimary, targetScheme.onPrimary, mix),
+                Color.White,
+                target.onPrimaryContainerLight,
+            ),
+            primaryContainer = container,
+            onPrimaryContainer = pickOnColor(
+                baseScheme.primaryContainer,
+                container,
+                lerp(baseScheme.onPrimaryContainer, targetScheme.onPrimaryContainer, mix),
+                target.onPrimaryContainerDark,
+                target.onPrimaryContainerLight,
+            ),
+            inversePrimary = accent.mixToneColor(baseScheme.inversePrimary, targetScheme.inversePrimary, tone),
+        )
+    }
+
+    if (!hasShade) return tonedScheme
+    val primary = tonedScheme.primary.withAccentShade(shade)
+    // Контейнеры сдвигаются мягче, чтобы не терять разницу с основным цветом.
+    val container = tonedScheme.primaryContainer.withAccentShade(shade * 0.5f)
+    return tonedScheme.copy(
+        primary = primary,
+        onPrimary = pickOnColor(tonedScheme.primary, primary, tonedScheme.onPrimary, Color.White, accent.onPrimaryContainerLight),
+        primaryContainer = container,
+        onPrimaryContainer = pickOnColor(
+            tonedScheme.primaryContainer,
+            container,
+            tonedScheme.onPrimaryContainer,
+            accent.onPrimaryContainerDark,
+            accent.onPrimaryContainerLight,
+        ),
+        inversePrimary = tonedScheme.inversePrimary.withAccentShade(shade),
+    )
+}
+
+private fun buildBaseAppColorScheme(
+    isDark: Boolean,
+    accent: AppAccentColor,
+    style: AppInterfaceStyle,
+): ColorScheme {
     val baseScheme = if (isDark) darkColorScheme() else lightColorScheme()
-    return if (isDark) {
+    val accented = if (isDark) {
         baseScheme.copy(
             primary = accent.primaryDark,
             onPrimary = accent.onPrimaryDark,
@@ -201,6 +437,59 @@ fun buildAppColorScheme(isDark: Boolean, accent: AppAccentColor): ColorScheme {
             primaryContainer = accent.primaryContainerLight,
             onPrimaryContainer = accent.onPrimaryContainerLight,
             inversePrimary = accent.primaryDark,
+        )
+    }
+    return when (style) {
+        AppInterfaceStyle.ORIGINAL -> accented
+        AppInterfaceStyle.AURORA -> darkColorScheme(
+            primary = Color(0xFFB8F3FF), onPrimary = Color(0xFF062A36),
+            primaryContainer = Color(0xFF25465B), onPrimaryContainer = Color(0xFFE2F8FF),
+            secondary = Color(0xFFC9B8FF), tertiary = Color(0xFFFFC982),
+            background = Color(0xFF090B17), onBackground = Color(0xFFF1F4FF),
+            surface = Color(0xFF111627), onSurface = Color(0xFFF1F4FF),
+            surfaceVariant = Color(0xFF20283D), onSurfaceVariant = Color(0xFFAEBBD2),
+            outline = Color(0xFF53627C), outlineVariant = Color(0xFF2D3850),
+        )
+        AppInterfaceStyle.CALM -> lightColorScheme(
+            primary = Color(0xFF527C6D), onPrimary = Color.White,
+            primaryContainer = Color(0xFFD8E9DE), onPrimaryContainer = Color(0xFF173B30),
+            secondary = Color(0xFF876C58), secondaryContainer = Color(0xFFEDE2D6), tertiary = Color(0xFF65758B),
+            background = Color(0xFFF3F5EE), onBackground = Color(0xFF202B26),
+            surface = Color(0xFFFAFBF7), onSurface = Color(0xFF202B26),
+            surfaceVariant = Color(0xFFE2E9E0), onSurfaceVariant = Color(0xFF59665F),
+            surfaceContainer = Color(0xFFEDF1E9), surfaceContainerLow = Color(0xFFF7F8F3),
+            outline = Color(0xFF87948B), outlineVariant = Color(0xFFCFD9CF),
+        )
+        AppInterfaceStyle.FOCUS -> lightColorScheme(
+            primary = Color(0xFF6D5F52), onPrimary = Color.White,
+            primaryContainer = Color(0xFFE6DDD2), onPrimaryContainer = Color(0xFF33291F),
+            secondary = Color(0xFF7B6E63), secondaryContainer = Color(0xFFE9E1D8),
+            background = Color(0xFFF4F1EC), onBackground = Color(0xFF28241F),
+            surface = Color(0xFFFCFAF6), onSurface = Color(0xFF28241F),
+            surfaceVariant = Color(0xFFE8E1D8), onSurfaceVariant = Color(0xFF665D54),
+            surfaceContainer = Color(0xFFEEE9E2), surfaceContainerLow = Color(0xFFF8F5F0),
+            outline = Color(0xFF958A7E), outlineVariant = Color(0xFFD8CFC4),
+        )
+        AppInterfaceStyle.AFTERHOURS -> darkColorScheme(
+            primary = Color(0xFFC8FF52), onPrimary = Color(0xFF172400),
+            primaryContainer = Color(0xFF354B08), onPrimaryContainer = Color(0xFFE9FFC0),
+            secondary = Color(0xFFB8C2A4), tertiary = Color(0xFFFFB4A8),
+            background = Color(0xFF090A08), onBackground = Color(0xFFF0F2E9),
+            surface = Color(0xFF11130F), onSurface = Color(0xFFF0F2E9),
+            surfaceVariant = Color(0xFF242820), onSurfaceVariant = Color(0xFFA6AD9C),
+            outline = Color(0xFF5E6656), outlineVariant = Color(0xFF30352B),
+        )
+        AppInterfaceStyle.CASSETTE -> darkColorScheme(
+            primary = Color(0xFFFFB86B), onPrimary = Color(0xFF402300),
+            primaryContainer = Color(0xFF6B4125), onPrimaryContainer = Color(0xFFFFE1BF),
+            secondary = Color(0xFFD69A72), onSecondary = Color(0xFF3B2114),
+            secondaryContainer = Color(0xFF513426), onSecondaryContainer = Color(0xFFF2D4BA),
+            tertiary = Color(0xFFC7B98A), background = Color(0xFF211711),
+            onBackground = Color(0xFFF4E8DA), surface = Color(0xFF2A1D16),
+            onSurface = Color(0xFFF4E8DA), surfaceVariant = Color(0xFF453226),
+            onSurfaceVariant = Color(0xFFD0B7A1), outline = Color(0xFF94755F),
+            surfaceContainer = Color(0xFF312219), surfaceContainerLow = Color(0xFF271B14),
+            outlineVariant = Color(0xFF513B2D),
         )
     }
 }

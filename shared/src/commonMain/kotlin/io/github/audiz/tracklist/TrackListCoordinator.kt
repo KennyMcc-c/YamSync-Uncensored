@@ -84,6 +84,41 @@ class TrackListCoordinator(
 
     val loadedTracks = mutableStateListOf<FullTrackInfo>()
 
+    var sortOrder by mutableStateOf(TrackListSort())
+        private set
+
+    private val originalLoadedTracks = mutableListOf<FullTrackInfo>()
+
+    private fun syncLoadedTracksFromOriginal() {
+        val sorted = sortOrder.applyTo(originalLoadedTracks)
+        loadedTracks.clear()
+        loadedTracks.addAll(sorted)
+    }
+
+    private fun replaceTracks(tracks: List<FullTrackInfo>) {
+        originalLoadedTracks.clear()
+        originalLoadedTracks.addAll(tracks)
+        syncLoadedTracksFromOriginal()
+    }
+
+    private fun appendTracks(newTracks: List<FullTrackInfo>) {
+        if (newTracks.isEmpty()) return
+        originalLoadedTracks.addAll(newTracks)
+        syncLoadedTracksFromOriginal()
+    }
+
+    fun applySortOrder(newSort: TrackListSort) {
+        if (originalLoadedTracks.isEmpty() && loadedTracks.isNotEmpty()) {
+            originalLoadedTracks.addAll(loadedTracks)
+        }
+        sortOrder = newSort
+        syncLoadedTracksFromOriginal()
+    }
+
+    fun selectSortField(field: TrackListSortField) {
+        applySortOrder(sortOrder.selectField(field))
+    }
+
     var allTrackIds by mutableStateOf(listOf<String>())
         private set
 
@@ -132,7 +167,8 @@ class TrackListCoordinator(
     private val pageSize = 100
     private var currentOffset = 0
     private var isChunkLoading = false
-    private var currentCacheKey: String? = null
+    var currentCacheKey: String? by mutableStateOf(null)
+        private set
     private var paginationJob: Job? = null
     private var isCoordinatorLoading = false
 
@@ -144,6 +180,8 @@ class TrackListCoordinator(
 
     fun resetPagination() {
         loadedTracks.clear()
+        originalLoadedTracks.clear()
+        sortOrder = TrackListSort()
         allTrackIds = emptyList()
         chartTrackPositions = emptyMap()
         currentOffset = 0
@@ -153,24 +191,33 @@ class TrackListCoordinator(
 
     fun clearAll() {
         loadedTracks.clear()
+        originalLoadedTracks.clear()
+        sortOrder = TrackListSort()
         allTrackIds = emptyList()
     }
 
     fun removeTrack(trackId: String) {
         val cleanId = trackId.removePrefix("local:")
-        loadedTracks.removeAll {
+        val matcher: (FullTrackInfo) -> Boolean = {
             it.id == trackId || it.realId == trackId ||
             it.id.removePrefix("local:") == cleanId ||
             it.realId?.removePrefix("local:") == cleanId
         }
+        originalLoadedTracks.removeAll(matcher)
+        loadedTracks.removeAll(matcher)
         allTrackIds = allTrackIds.filter {
             it != trackId && it.removePrefix("local:") != cleanId
         }
     }
 
     fun removeTrackFromLoaded(predicate: (FullTrackInfo) -> Boolean) {
+        originalLoadedTracks.removeAll(predicate)
         loadedTracks.removeAll(predicate)
-        allTrackIds = loadedTracks.map { it.id }
+        allTrackIds = if (originalLoadedTracks.isNotEmpty()) {
+            originalLoadedTracks.map { it.id }
+        } else {
+            loadedTracks.map { it.id }
+        }
     }
 
     /**
@@ -216,9 +263,9 @@ class TrackListCoordinator(
         }
     }
 
-    private fun setLoading(loading: Boolean) {
+    private fun setLoading(loading: Boolean, notifyUi: Boolean = true) {
         isCoordinatorLoading = loading
-        onLoadingChanged(loading)
+        if (notifyUi) onLoadingChanged(loading)
     }
 
     suspend fun loadNextPageChunk(): Boolean {
@@ -230,16 +277,16 @@ class TrackListCoordinator(
                 val details = withContext(DispatcherIO) {
                     repository.getTracksDetails(nextChunk)
                 }
-                val existingIds = loadedTracks.map { it.id }.toSet()
+                val existingIds = originalLoadedTracks.mapTo(HashSet()) { it.id }
                 val uniqueNewTracks = details.result.filter { it.id !in existingIds }
-                loadedTracks.addAll(uniqueNewTracks)
+                appendTracks(uniqueNewTracks)
                 currentOffset += nextChunk.size
 
                 val cleanTitle = currentScreenTitle.removeSuffix(" [Офлайн-кеш]").trim()
                 val resolvedCacheKey = currentCacheKey ?: cleanTitle
                 if (!isDownloadedTracksScreen && resolvedCacheKey.isNotBlank() && resolvedCacheKey != "Поиск" && resolvedCacheKey != "Результаты поиска") {
                     withContext(DispatcherIO) {
-                        savePlaylistTracksCache(getMusicStoragePath(), resolvedCacheKey, loadedTracks.toList())
+                        savePlaylistTracksCache(getMusicStoragePath(), resolvedCacheKey, originalLoadedTracks.toList())
                     }
                 }
                 canLoadMore = currentOffset < allTrackIds.size
@@ -260,13 +307,15 @@ class TrackListCoordinator(
         origin: TracksListOrigin? = null,
         cacheKey: String? = null,
         updatePlaylistContext: Boolean = true,
+        openScreen: Boolean = true,
         initialChartPositions: Map<String, ChartPositionInfo> = emptyMap(),
+        onTracksLoaded: (() -> Unit)? = null,
         fetchIdsAndTracksBlock: (suspend () -> Pair<List<String>, List<FullTrackInfo>>)? = null,
         fetchIdsBlock: (suspend () -> List<String>)? = null
     ) {
         paginationJob?.cancel()
         isDownloadedTracksScreen = false
-        onSetTracksListVisible(true)
+        if (openScreen) onSetTracksListVisible(true)
         tracksListOrigin = origin ?: if (getSearchResult() != null) TracksListOrigin.SEARCH else TracksListOrigin.HOME
         viewedUserPlaylist = userPlaylist
         if (updatePlaylistContext && !isBrowsingPreview) playlistManager.currentOpenUserPlaylist = userPlaylist
@@ -282,10 +331,10 @@ class TrackListCoordinator(
 
         resetPagination()
         chartTrackPositions = initialChartPositions
-        setLoading(true)
+        setLoading(true, notifyUi = openScreen)
 
         paginationJob = launchSafe {
-            onError(null)
+            if (openScreen) onError(null)
             yield()
             try {
                 if (fetchIdsAndTracksBlock != null) {
@@ -295,34 +344,36 @@ class TrackListCoordinator(
                         playlistManager.likedTrackIds.addAll(ids.map { it.removePrefix("local:").substringBefore(":") })
                     }
                     if (richTracks.isNotEmpty()) {
-                        loadedTracks.clear()
-                        loadedTracks.addAll(richTracks)
+                        replaceTracks(richTracks)
                         currentOffset = richTracks.size
                         canLoadMore = currentOffset < allTrackIds.size
                         if (resolvedCacheKey.isNotBlank() && resolvedCacheKey != "Поиск" && resolvedCacheKey != "Результаты поиска") {
                             withContext(DispatcherIO) {
-                                savePlaylistTracksCache(getMusicStoragePath(), resolvedCacheKey, loadedTracks.toList())
+                                savePlaylistTracksCache(getMusicStoragePath(), resolvedCacheKey, originalLoadedTracks.toList())
                             }
                         }
+                        onTracksLoaded?.invoke()
                     } else if (allTrackIds.isNotEmpty()) {
-                        loadedTracks.clear()
+                        replaceTracks(emptyList())
                         currentOffset = 0
                         loadNextPageChunk()
                         canLoadMore = currentOffset < allTrackIds.size
+                        onTracksLoaded?.invoke()
                     } else {
-                        if (loadedTracks.isEmpty()) {
+                        if (loadedTracks.isEmpty() && openScreen) {
                             onError("Треков не найдено.")
                         }
                     }
                 } else if (fetchIdsBlock != null) {
                     allTrackIds = fetchIdsBlock()
                     if (allTrackIds.isNotEmpty()) {
-                        loadedTracks.clear()
+                        replaceTracks(emptyList())
                         currentOffset = 0
                         loadNextPageChunk()
                         canLoadMore = currentOffset < allTrackIds.size
+                        onTracksLoaded?.invoke()
                     } else {
-                        if (loadedTracks.isEmpty()) {
+                        if (loadedTracks.isEmpty() && openScreen) {
                             onError("Треков не найдено.")
                         }
                     }
@@ -356,8 +407,7 @@ class TrackListCoordinator(
                         }
                     }
                     if (fallbackCached.isNotEmpty()) {
-                        loadedTracks.clear()
-                        loadedTracks.addAll(fallbackCached)
+                        replaceTracks(fallbackCached)
                         allTrackIds = fallbackCached.map { it.id }
                         if (resolvedCacheKey.startsWith("chart_") && chartTrackPositions.isEmpty()) {
                             chartTrackPositions = buildMap {
@@ -377,11 +427,11 @@ class TrackListCoordinator(
                             }
                         }
                     } else {
-                        onError("Не удалось подключиться к интернету и нет сохранённого кеша для '$cleanTitle'")
+                        if (openScreen) onError("Не удалось подключиться к интернету и нет сохранённого кеша для '$cleanTitle'")
                     }
                 }
             } finally {
-                setLoading(false)
+                setLoading(false, notifyUi = openScreen)
             }
         }
     }
@@ -402,8 +452,7 @@ class TrackListCoordinator(
                         loadPlaylistTracksCache(getMusicStoragePath(), resolvedCacheKey)
                     }
                     if (cached.isNotEmpty()) {
-                        loadedTracks.clear()
-                        loadedTracks.addAll(cached)
+                        replaceTracks(cached)
                         allTrackIds = cached.map { it.id }
                         currentOffset = cached.size
                         canLoadMore = false
@@ -471,7 +520,7 @@ class TrackListCoordinator(
                 downloadedAlbums.clear()
                 downloadedAlbums.addAll(buildDownloadedAlbums(tracks))
                 if (tracks.isNotEmpty()) {
-                    loadedTracks.addAll(tracks)
+                    replaceTracks(tracks)
                     allTrackIds = tracks.map { it.id }
                     canLoadMore = false
                     AppLogger.d("TrackListCoordinator", "Загружено с диска ${tracks.size} треков без сетевых запросов")
@@ -576,7 +625,13 @@ class TrackListCoordinator(
         }
     }
 
-    fun loadPlaylist(playlist: PlaylistInfo, restoreTrackId: String? = null, origin: TracksListOrigin? = null) {
+    fun loadPlaylist(
+        playlist: PlaylistInfo,
+        restoreTrackId: String? = null,
+        origin: TracksListOrigin? = null,
+        openScreen: Boolean = true,
+        onTracksLoaded: (() -> Unit)? = null,
+    ) {
         val title = playlist.title.ifBlank { "Плейлист" }
         val isUserPlaylist = playlistManager.userPlaylists.any { it.kind == playlist.kind }
         val kind = playlist.kind
@@ -603,6 +658,8 @@ class TrackListCoordinator(
                 origin = origin,
                 userPlaylist = if (isUserPlaylist) playlist else null,
                 restoreTrackId = restoreTrackId,
+                openScreen = openScreen,
+                onTracksLoaded = onTracksLoaded,
                 fetchIdsAndTracksBlock = {
                     withContext(DispatcherIO) {
                         repository.getPlaylistWithTracksByUidKind(playlist.uid, kind)
@@ -616,6 +673,8 @@ class TrackListCoordinator(
                 origin = origin,
                 userPlaylist = if (isUserPlaylist) playlist else null,
                 restoreTrackId = restoreTrackId,
+                openScreen = openScreen,
+                onTracksLoaded = onTracksLoaded,
                 fetchIdsAndTracksBlock = {
                     withContext(DispatcherIO) {
                         try {
@@ -636,6 +695,8 @@ class TrackListCoordinator(
                 origin = origin,
                 userPlaylist = if (isUserPlaylist) playlist else null,
                 restoreTrackId = restoreTrackId,
+                openScreen = openScreen,
+                onTracksLoaded = onTracksLoaded,
                 fetchIdsAndTracksBlock = {
                     withContext(DispatcherIO) {
                         repository.getPlaylistWithTracksByUidKind(playlist.uid, fallbackKind)
@@ -672,7 +733,9 @@ class TrackListCoordinator(
         chartTitle: String? = null,
         preloadedChart: ChartCollection? = null,
         origin: TracksListOrigin? = null,
-        restoreTrackId: String? = null
+        restoreTrackId: String? = null,
+        openScreen: Boolean = true,
+        onTracksLoaded: (() -> Unit)? = null,
     ) {
         val resolvedChartId = chartId.ifBlank { "russia" }
         val title = chartTitle?.takeIf { it.isNotBlank() } ?: preloadedChart?.title ?: "Чарт"
@@ -693,7 +756,9 @@ class TrackListCoordinator(
             cacheKey = cacheKey,
             origin = origin,
             restoreTrackId = restoreTrackId,
+            openScreen = openScreen,
             initialChartPositions = initialPositions,
+            onTracksLoaded = onTracksLoaded,
             fetchIdsAndTracksBlock = {
                 val resolvedChart = withContext(DispatcherIO) {
                     val fresh = if (preloadedChart != null && preloadedChart.tracks.size >= 15 && restoreTrackId == null) {
@@ -862,8 +927,7 @@ class TrackListCoordinator(
                     getTracksFromLocalPaths(playlist.trackPaths)
                 }
                 if (tracks.isNotEmpty()) {
-                    loadedTracks.clear()
-                    loadedTracks.addAll(tracks)
+                    replaceTracks(tracks)
                     allTrackIds = tracks.map { it.id }
                     canLoadMore = false
                     AppLogger.d("TrackListCoordinator", "Открыт локальный плейлист '${playlist.title}' (${tracks.size} треков)")
@@ -944,8 +1008,7 @@ class TrackListCoordinator(
                     localMediaManager.getTracksForSource(source)
                 }
                 if (tracks.isNotEmpty()) {
-                    loadedTracks.clear()
-                    loadedTracks.addAll(tracks)
+                    replaceTracks(tracks)
                     allTrackIds = tracks.map { it.id }
                     canLoadMore = false
                     AppLogger.d("TrackListCoordinator", "Открыт пользовательский источник '${source.name}' (${tracks.size} треков)")
@@ -1011,8 +1074,7 @@ class TrackListCoordinator(
                     }
                 }
                 if (tracks.isNotEmpty()) {
-                    loadedTracks.clear()
-                    loadedTracks.addAll(tracks)
+                    replaceTracks(tracks)
                     allTrackIds = tracks.map { it.id }
                     canLoadMore = false
                     AppLogger.i("TrackListCoordinator", "Запущена папка '$folderName' (рекурсивно: $isRecursive, ${tracks.size} треков)")
@@ -1083,8 +1145,7 @@ class TrackListCoordinator(
                     }
                 }
                 if (tracks.isNotEmpty()) {
-                    loadedTracks.clear()
-                    loadedTracks.addAll(tracks)
+                    replaceTracks(tracks)
                     allTrackIds = tracks.map { it.id }
                     canLoadMore = false
                     AppLogger.d("TrackListCoordinator", "Восстановлена папка '$folderName' (рекурсивно: $isRecursive, ${tracks.size} треков)")
@@ -1156,8 +1217,7 @@ class TrackListCoordinator(
         playlistManager.currentOpenUserPlaylist = null
         resetPagination()
         val queue = if (folderTracks.contains(track)) folderTracks else (listOf(track) + folderTracks)
-        loadedTracks.clear()
-        loadedTracks.addAll(queue)
+        replaceTracks(queue)
         allTrackIds = queue.map { it.id }
         canLoadMore = false
         onPlayTrack(

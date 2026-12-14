@@ -63,7 +63,7 @@ fun FilledIconButton(
     contentDescription: String,
     modifier: Modifier = Modifier,
     size: Dp = 36.dp,
-    shape: Shape = CircleShape,
+    shape: Shape = LocalAppStyle.current.buttonShape,
     containerColor: Color = MaterialTheme.colorScheme.primary,
     contentColor: Color = MaterialTheme.colorScheme.onPrimary,
     isLoading: Boolean = false,
@@ -113,7 +113,7 @@ fun OutlineIconButton(
     contentDescription: String,
     modifier: Modifier = Modifier,
     size: Dp = 36.dp,
-    shape: Shape = CircleShape,
+    shape: Shape = LocalAppStyle.current.buttonShape,
     borderColor: Color = MaterialTheme.colorScheme.outline,
     contentColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
     isLoading: Boolean = false,
@@ -164,7 +164,7 @@ fun GhostIconButton(
     modifier: Modifier = Modifier,
     size: Dp = 36.dp,
     iconSize: Dp? = null,
-    shape: Shape = CircleShape,
+    shape: Shape = LocalAppStyle.current.buttonShape,
     contentColor: Color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
     enabled: Boolean = true,
     onClick: () -> Unit
@@ -209,6 +209,7 @@ fun TintedToggleButton(
 ) {
     val bg = if (isActive) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else Color.Transparent
     val tint = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+    val buttonShape = LocalAppStyle.current.buttonShape
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(
@@ -224,8 +225,8 @@ fun TintedToggleButton(
         modifier = modifier
             .size(size)
             .scale(scale)
-            .clip(RoundedCornerShape(8.dp))
-            .background(bg, RoundedCornerShape(8.dp))
+            .clip(buttonShape)
+            .background(bg, buttonShape)
             .clickable(
                 interactionSource = interactionSource,
                 onClick = onClick

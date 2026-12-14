@@ -13,6 +13,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Login
 import androidx.compose.material.icons.filled.Extension
@@ -39,9 +40,12 @@ import androidx.compose.ui.unit.dp
 
 data class SettingsState(
     val isRecordToDiskActive: Boolean = false,
-    val selectedQuality: String = "2",
-    val appTheme: String = "Dark",
+    val selectedQuality: String = "1",
+    val appTheme: String = defaultAppTheme(),
     val accentColor: String = "purple",
+    val accentShade: Float = 0f,
+    val accentTone: Float = 0f,
+    val interfaceStyle: String = "original",
     val musicStoragePath: String = "",
     val currentAccessToken: String = "",
     val authStatusMessage: String? = null,
@@ -66,6 +70,17 @@ data class SettingsState(
     val customWallpaper: ImageBitmap? = null,
     val isWallpaperImporting: Boolean = false,
     val wallpaperImportError: String? = null,
+    val isSpectrumVisualizerEnabled: Boolean = true,
+    val isLyricsTranslationEnabled: Boolean = true,
+    val trackTitleMarqueeMode: TrackTitleMarqueeMode = TrackTitleMarqueeMode.BOUNCE,
+    val isHomeHeroBackdropEnabled: Boolean = true,
+    val isHomeHeroCoverPinned: Boolean = false,
+    val canPinHomeHeroCover: Boolean = false,
+    val isHomeRowCoversEnabled: Boolean = true,
+    val isHomeRowCoversPinned: Boolean = false,
+    val homeLayout: HomeLayout = HomeLayout(),
+    val homeFreshSourceKey: String? = null,
+    val homeFreshSources: List<HomeFreshSource> = emptyList(),
 )
 
 data class SettingsActions(
@@ -74,6 +89,9 @@ data class SettingsActions(
     val onSaveQuality: (String) -> Unit = {},
     val onSaveTheme: (String) -> Unit = {},
     val onSaveAccentColor: (String) -> Unit = {},
+    val onChangeAccentShade: (shade: Float, persist: Boolean) -> Unit = { _, _ -> },
+    val onChangeAccentTone: (tone: Float, persist: Boolean) -> Unit = { _, _ -> },
+    val onSaveInterfaceStyle: (String) -> Unit = {},
     val onSaveMusicPath: (String) -> Unit = {},
     val onSaveToken: (token: String, onComplete: (Boolean) -> Unit) -> Unit = { _, _ -> },
     val onClearAuthStatus: () -> Unit = {},
@@ -96,6 +114,15 @@ data class SettingsActions(
     val onSaveBackgroundPattern: (BackgroundPattern) -> Unit = {},
     val onRuTrackerReady: () -> Unit = {},
     val onChooseWallpaper: () -> Unit = {},
+    val onToggleSpectrumVisualizer: (Boolean) -> Unit = {},
+    val onToggleLyricsTranslation: (Boolean) -> Unit = {},
+    val onSaveTrackTitleMarqueeMode: (TrackTitleMarqueeMode) -> Unit = {},
+    val onToggleHomeHeroBackdrop: (Boolean) -> Unit = {},
+    val onToggleHomeHeroCoverPinned: (Boolean) -> Unit = {},
+    val onToggleHomeRowCovers: (Boolean) -> Unit = {},
+    val onToggleHomeRowCoversPinned: (Boolean) -> Unit = {},
+    val onSaveHomeLayout: (HomeLayout) -> Unit = {},
+    val onSaveHomeFreshSource: (String?) -> Unit = {},
 )
 
 @Composable
@@ -155,11 +182,15 @@ fun SettingsDialog(
     ) {
         val settingsScrollState = key(currentSection, currentPage) { rememberScrollState() }
 
-        Surface(modifier = Modifier.fillMaxSize()) {
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = MaterialTheme.colorScheme.background,
+        ) {
             BoxWithConstraints(
                 modifier = Modifier.fillMaxSize().appWallpaper()
                     .windowInsetsPadding(WindowInsets.safeDrawing)
             ) {
+                AppStyleBackdrop()
                 val horizontalPadding = if (maxWidth < 450.dp) 12.dp else 16.dp
                 Column(modifier = Modifier.fillMaxSize()) {
                     Row(
@@ -272,7 +303,24 @@ private enum class SettingsSection(
         "Загрузки", Icons.Filled.Download,
         listOf(SettingsBlock.DownloadQuality, SettingsBlock.RecordToDisk, SettingsBlock.DownloadFolder, SettingsBlock.Storage)
     ),
-    Appearance("Оформление", Icons.Filled.Palette, listOf(SettingsBlock.Theme, SettingsBlock.Background, SettingsBlock.InterfaceMode)),
+    Appearance(
+        "Оформление",
+        Icons.Filled.Palette,
+        listOf(
+            SettingsBlock.InterfaceStyle,
+            SettingsBlock.Theme,
+            SettingsBlock.Background,
+            SettingsBlock.InterfaceMode,
+            SettingsBlock.SearchEngines,
+            SettingsBlock.SpectrumVisualizer,
+            SettingsBlock.TrackTitleMarquee,
+            SettingsBlock.LyricsTranslation,
+        )
+    ),
+    Home(
+        "Главная", Icons.Filled.Home,
+        listOf(SettingsBlock.HomeBackgrounds, SettingsBlock.HomeSections, SettingsBlock.HomeFreshSource)
+    ),
     MyWave("Моя волна", Icons.Filled.Waves, listOf(SettingsBlock.WaveLoopProtection)),
     Addons("Дополнения", Icons.Filled.Extension, emptyList()),
     Diagnostics("Диагностика", Icons.Filled.MonitorHeart, listOf(SettingsBlock.Logs, SettingsBlock.WaveConnection)),
@@ -280,15 +328,16 @@ private enum class SettingsSection(
 
     fun summary(state: SettingsState): String? = when (this) {
         Sound -> if (state.crossfadeSeconds == 0) "Переход выключен" else "Переход: ${state.crossfadeSeconds} сек"
-        Downloads -> if (state.selectedQuality == "1") "Низкое качество" else "Высокое качество"
+        Downloads -> if (state.selectedQuality == "1") "Оптимальное качество" else "Максимальное качество"
         Appearance -> {
             val theme = when (state.appTheme) {
                 "Light" -> "Светлая"
-                "System" -> "Системная"
-                else -> "Тёмная"
+                "Dark" -> "Тёмная"
+                else -> "Как в системе"
             }
-            "$theme · ${AppAccentColor.fromKey(state.accentColor).title}"
+            "${AppInterfaceStyle.fromKey(state.interfaceStyle).title} · $theme · ${AppAccentColor.fromKey(state.accentColor).title}"
         }
+        Home -> "${state.homeLayout.visibleSections.size} из ${HomeSection.entries.size} блоков на главной"
         MyWave -> if (state.waveLoopProtectionEnabled) "Защита от зацикливания включена" else null
         Addons -> "Версии треков · ${state.fckCensorControl.title}"
         Account -> SettingsPage.entries.filter { it.section == Account && (it != SettingsPage.RuTracker || io.github.audiz.torrent.Trackers.direct != null) }.joinToString(" · ") { it.title }
@@ -305,9 +354,11 @@ private fun SettingsSectionMenu(state: SettingsState, onOpen: (SettingsSection) 
 
 @Composable
 private fun SettingsMenuRow(title: String, icon: ImageVector, summary: String?, onClick: () -> Unit) {
+    val isOriginal = LocalAppStyle.current.style == AppInterfaceStyle.ORIGINAL
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .then(if (isOriginal) Modifier else Modifier.appCard())
             .heightIn(min = 56.dp)
             .clickable(role = Role.Button, onClick = onClick)
             .pointerHoverIcon(PointerIcon.Hand)
@@ -341,5 +392,9 @@ private fun SettingsMenuRow(title: String, icon: ImageVector, summary: String?, 
             modifier = Modifier.size(20.dp)
         )
     }
-    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+    if (isOriginal) {
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+    } else {
+        Spacer(Modifier.height(6.dp))
+    }
 }

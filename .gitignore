@@ -31,5 +31,6 @@ GEMINI.md.txt
 # Локальные ключи и профили подписи не должны попадать в репозиторий.
 *.jks
 *.keystore
+keystore.properties
 *.p12
 *.mobileprovision

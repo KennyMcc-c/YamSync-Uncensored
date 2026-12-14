@@ -4,7 +4,13 @@ import io.github.audiz.download.SavedTrack
 import io.github.audiz.download.TrackDownloadFailure
 import io.github.audiz.download.TrackDownloadResult
 
-data class FailedDownloadTrack(val trackId: String, val label: String, val reason: String)
+data class FailedDownloadTrack(
+    val trackId: String,
+    val label: String,
+    val reason: String,
+) {
+    val title: String get() = label.substringAfterLast('/')
+}
 
 data class PlaylistDownloadReport(
     val playlistTitle: String,

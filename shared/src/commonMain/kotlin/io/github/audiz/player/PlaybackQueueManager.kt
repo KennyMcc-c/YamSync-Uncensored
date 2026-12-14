@@ -2,12 +2,27 @@ package io.github.audiz.player
 
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.setValue
 import io.github.audiz.AppConfigKeys
 import io.github.audiz.loadAppConfig
 import io.github.audiz.models.FullTrackInfo
 import io.github.audiz.saveAppConfig
 import io.github.audiz.synchronized
+
+enum class RepeatMode {
+    OFF, QUEUE, TRACK;
+
+    fun next(): RepeatMode = when (this) {
+        OFF -> QUEUE
+        QUEUE -> TRACK
+        TRACK -> OFF
+    }
+
+    companion object {
+        fun fromSaved(value: String?): RepeatMode = entries.firstOrNull { it.name == value } ?: OFF
+    }
+}
 
 class PlaybackQueueManager {
     companion object {
@@ -36,10 +51,18 @@ class PlaybackQueueManager {
             saveAppConfig(AppConfigKeys.PLAYER_SHUFFLE, value.toString())
         }
 
+    private var _repeatMode = mutableStateOf(RepeatMode.fromSaved(loadAppConfig(AppConfigKeys.PLAYER_REPEAT_MODE)))
+    var repeatMode: RepeatMode
+        get() = _repeatMode.value
+        set(value) {
+            _repeatMode.value = value
+            saveAppConfig(AppConfigKeys.PLAYER_REPEAT_MODE, value.name)
+        }
+
     var plannedNextTrack by mutableStateOf<FullTrackInfo?>(null)
 
-    val playbackHistory = mutableListOf<String>()
-    val forwardHistory = mutableListOf<String>()
+    val playbackHistory = mutableStateListOf<String>()
+    val forwardHistory = mutableStateListOf<String>()
 
     // 🔀 ID треков, уже сыгравших в текущем цикле перемешивания (True Shuffle)
     val playedInCycleTrackIds = mutableSetOf<String>()
@@ -123,22 +146,9 @@ class PlaybackQueueManager {
         loadedTracks: List<FullTrackInfo>,
         searchTracks: List<FullTrackInfo>
     ): FullTrackInfo? {
-        return synchronized(forwardHistory) {
-            while (forwardHistory.isNotEmpty()) {
-                val nextId = forwardHistory.removeLastOrNull() ?: break
-                if (!isSameTrackId(nextId, activeId)) {
-                    if (activeId != null) {
-                        recordPlayed(activeId)
-                    }
-                    val foundLoaded = loadedTracks.firstOrNull { isSameTrack(it, nextId) }
-                    if (foundLoaded != null) return@synchronized foundLoaded
-
-                    val foundSearch = searchTracks.firstOrNull { isSameTrack(it, nextId) }
-                    if (foundSearch != null) return@synchronized foundSearch
-                }
-            }
-            null
-        }
+        val track = popHistoryTrack(forwardHistory, activeId, loadedTracks, searchTracks)
+        if (track != null && activeId != null) recordPlayed(activeId)
+        return track
     }
 
     fun popPrevFromPlaybackHistory(
@@ -146,22 +156,25 @@ class PlaybackQueueManager {
         loadedTracks: List<FullTrackInfo>,
         searchTracks: List<FullTrackInfo>
     ): FullTrackInfo? {
-        return synchronized(playbackHistory) {
-            while (playbackHistory.isNotEmpty()) {
-                val prevId = playbackHistory.removeLastOrNull() ?: break
-                if (!isSameTrackId(prevId, activeId)) {
-                    if (activeId != null) {
-                        recordForward(activeId)
-                    }
-                    val foundLoaded = loadedTracks.firstOrNull { isSameTrack(it, prevId) }
-                    if (foundLoaded != null) return@synchronized foundLoaded
+        val track = popHistoryTrack(playbackHistory, activeId, loadedTracks, searchTracks)
+        if (track != null && activeId != null) recordForward(activeId)
+        return track
+    }
 
-                    val foundSearch = searchTracks.firstOrNull { isSameTrack(it, prevId) }
-                    if (foundSearch != null) return@synchronized foundSearch
-                }
+    private fun popHistoryTrack(
+        history: MutableList<String>,
+        activeId: String?,
+        loadedTracks: List<FullTrackInfo>,
+        searchTracks: List<FullTrackInfo>,
+    ): FullTrackInfo? = synchronized(history) {
+        val tracks = historyTrackIndex(history, loadedTracks, searchTracks)
+        while (history.isNotEmpty()) {
+            val id = history.removeAt(history.lastIndex)
+            if (!isSameTrackId(id, activeId)) {
+                tracks[id.removePrefix("local:")]?.let { return@synchronized it }
             }
-            null
         }
+        null
     }
 
     /**
@@ -218,9 +231,7 @@ class PlaybackQueueManager {
             recordPlayedInCycle(activeId)
         }
 
-        val unplayed = tracks.filter { track ->
-            !isTrackPlayedInCycle(track) && !isSameTrack(track, activeId)
-        }
+        val unplayed = unplayedShuffleTracks(activeId, tracks)
 
         if (unplayed.isNotEmpty()) {
             return unplayed
@@ -232,8 +243,64 @@ class PlaybackQueueManager {
 
         playedInCycleTrackIds.clear()
 
-        val newCycleCandidates = tracks.filter { !isSameTrack(it, lastCompletedCycleTrackId) }
-        return if (newCycleCandidates.isNotEmpty()) newCycleCandidates else tracks
+        return newShuffleCycleTracks(activeId, tracks)
+    }
+
+    internal fun previewShuffleCandidates(activeId: String?, tracks: List<FullTrackInfo>): List<FullTrackInfo> {
+        if (tracks.size <= 1) return tracks
+        return unplayedShuffleTracks(activeId, tracks).ifEmpty { newShuffleCycleTracks(activeId, tracks) }
+    }
+
+    private fun unplayedShuffleTracks(activeId: String?, tracks: List<FullTrackInfo>): List<FullTrackInfo> =
+        tracks.filter { !isTrackPlayedInCycle(it) && !isSameTrack(it, activeId) }
+
+    private fun newShuffleCycleTracks(activeId: String?, tracks: List<FullTrackInfo>): List<FullTrackInfo> =
+        tracks.filterNot { isSameTrack(it, activeId) }.ifEmpty { tracks }
+
+    internal fun peekHistoryTrack(
+        history: List<String>,
+        activeId: String?,
+        loadedTracks: List<FullTrackInfo>,
+        searchTracks: List<FullTrackInfo>,
+    ): FullTrackInfo? = synchronized(history) {
+        val tracks = historyTrackIndex(history, loadedTracks, searchTracks)
+        history.asReversed().firstNotNullOfOrNull { id ->
+            if (isSameTrackId(id, activeId)) null else tracks[id.removePrefix("local:")]
+        }
+    }
+
+    internal fun tracksFromHistory(
+        history: List<String>,
+        loadedTracks: List<FullTrackInfo>,
+        searchTracks: List<FullTrackInfo>,
+    ): List<FullTrackInfo> = synchronized(history) {
+        val tracks = historyTrackIndex(history, loadedTracks, searchTracks)
+        history.mapNotNull { tracks[it.removePrefix("local:")] }
+    }
+
+    private fun historyTrackIndex(
+        history: List<String>,
+        loadedTracks: List<FullTrackInfo>,
+        searchTracks: List<FullTrackInfo>,
+    ): Map<String, FullTrackInfo> {
+        if (history.isEmpty()) return emptyMap()
+        val ids = history.mapTo(mutableSetOf()) { it.removePrefix("local:") }
+        return buildMap {
+            for (track in loadedTracks.asSequence() + searchTracks.asSequence()) {
+                val id = track.id.removePrefix("local:")
+                if (id in ids) getOrPut(id) { track }
+                val realId = track.realId?.removePrefix("local:")
+                if (realId != null && realId in ids) getOrPut(realId) { track }
+                if (size == ids.size) break
+            }
+        }
+    }
+
+    /** Не меняет цикл shuffle: при Repeat OFF конец круга не начинает новый. */
+    fun hasUnplayedShuffleCandidate(activeId: String?, tracks: List<FullTrackInfo>): Boolean {
+        if (tracks.size <= 1) return false
+        if (playedInCycleTrackIds.isNotEmpty() && tracks.none { isTrackPlayedInCycle(it) }) return true
+        return tracks.any { track -> !isSameTrack(track, activeId) && !isTrackPlayedInCycle(track) }
     }
 
     fun calculateNextCandidate(
@@ -247,16 +314,7 @@ class PlaybackQueueManager {
             return nextWaveTrack
         }
 
-        if (forwardHistory.isNotEmpty()) {
-            val candidateId = forwardHistory.lastOrNull { !isSameTrackId(it, activeId) }
-            if (candidateId != null) {
-                val foundLoaded = loadedTracks.firstOrNull { isSameTrack(it, candidateId) }
-                if (foundLoaded != null) return foundLoaded
-                val searchTracks = searchTracks
-                val foundSearch = searchTracks.firstOrNull { isSameTrack(it, candidateId) }
-                if (foundSearch != null) return foundSearch
-            }
-        }
+        peekHistoryTrack(forwardHistory, activeId, loadedTracks, searchTracks)?.let { return it }
 
         if (loadedTracks.isNotEmpty()) {
             if (isShuffleEnabled) {

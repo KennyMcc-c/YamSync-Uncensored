@@ -35,7 +35,11 @@ internal fun TorrentPickerDialog(picker: TorrentPicker) {
     Dialog(onDismissRequest = picker::close, properties = DialogProperties(
         usePlatformDefaultWidth = false, dismissOnClickOutside = state !is TorrentPicker.State.Saving
     )) {
-        Surface(Modifier.widthIn(max = 620.dp).fillMaxWidth(.94f), shape = RoundedCornerShape(20.dp)) {
+        Surface(
+            Modifier.widthIn(max = 620.dp).fillMaxWidth(.94f),
+            shape = LocalAppStyle.current.cardShape,
+            color = appCardColor(),
+        ) {
             Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
                 Text(picker.title, style = MaterialTheme.typography.titleMedium,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)

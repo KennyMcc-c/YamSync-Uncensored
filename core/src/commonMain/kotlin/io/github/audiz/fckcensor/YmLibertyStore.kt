@@ -92,6 +92,12 @@ object YmLibertyStore {
     /** On the playback path, only use the snapshot loaded in the background. */
     fun loadedUrl(realId: Long): String? = tracks?.get(realId)
 
+    internal fun resetForTests(rawSnapshot: String? = null) {
+        tracks = rawSnapshot?.let { parse(it) }?.takeIf { it.isNotEmpty() }
+        lastLoadMs = if (tracks != null) currentTimeMillis() else 0L
+        cacheStore = null
+    }
+
     suspend fun ensureLoaded(force: Boolean = false) {
         if (tracks == null) {
             // Дисковый снимок доступен синхронному детектору сразу; сетевое

@@ -566,6 +566,7 @@ actual fun scanDownloadedTracks(basePath: String): List<FullTrackInfo> {
     val delimiters = listOf(" — ", " – ", " - ", "_—_", "_-_", "-")
 
     val fileLengths = mutableMapOf<String, Long>()
+    val fileModifiedTimes = mutableMapOf<String, Long>()
 
     try {
         val audioFiles = rootDirs.flatMap { rootDir ->
@@ -577,6 +578,7 @@ actual fun scanDownloadedTracks(basePath: String): List<FullTrackInfo> {
         for (file in audioFiles) {
             try {
             fileLengths[file.absolutePath] = file.length()
+            fileModifiedTimes[file.absolutePath] = file.lastModified()
             val meta = io.github.audiz.util.AudioHeaderParser.extractAudioMetadata(file)
             val rawName = downloadDisplayName(file)
             var artist = meta.artist?.takeIf { it.isNotBlank() } ?: ""
@@ -665,10 +667,9 @@ actual fun scanDownloadedTracks(basePath: String): List<FullTrackInfo> {
     }
 
     return deduplicated.sortedWith(
-        compareBy(
-            { it.artists.firstOrNull()?.name?.lowercase() ?: "" },
-            { it.title.lowercase() }
-        )
+        compareByDescending<FullTrackInfo> { fileModifiedTimes[it.realId ?: ""] ?: 0L }
+            .thenBy { it.artists.firstOrNull()?.name?.trim()?.lowercase() ?: "" }
+            .thenBy { it.title.trim().lowercase() }
     )
 }
 

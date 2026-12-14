@@ -56,14 +56,17 @@ object CoverImageLoader {
         if (clean.contains("%%")) {
             clean = clean.replace("%%", "${size}x${size}")
         }
-        if (!clean.startsWith("http://") && !clean.startsWith("https://")) {
+        if (clean.startsWith("//")) {
+            clean = "https:$clean"
+        } else if (!clean.startsWith("http://") && !clean.startsWith("https://")) {
             clean = "https://$clean"
         }
         return clean
     }
 
     private fun isLocal(uri: String): Boolean =
-        uri.startsWith("local:") || uri.startsWith("file:") || uri.startsWith("/")
+        uri.startsWith("local:") || uri.startsWith("file:") ||
+            (uri.startsWith("/") && !uri.startsWith("//"))
 
     /** Ключ кэша без обращения к диску: локальная обложка — по исходному пути, сетевая — по URL размера. */
     private fun cacheKey(coverUri: String?, size: Int): String? {

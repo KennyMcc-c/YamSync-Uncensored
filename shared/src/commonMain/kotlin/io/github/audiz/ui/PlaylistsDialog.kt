@@ -52,9 +52,9 @@ fun PlaylistsDialog(
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         Card(
-            shape = RoundedCornerShape(16.dp),
+            shape = LocalAppStyle.current.cardShape,
             colors = CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.surface
+                containerColor = appCardColor()
             ),
             elevation = CardDefaults.cardElevation(10.dp),
             modifier = Modifier
@@ -175,7 +175,7 @@ fun PlaylistsDialog(
                     TabRow(
                         selectedTabIndex = selectedTab,
                         containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                        modifier = Modifier.clip(RoundedCornerShape(12.dp))
+                        modifier = Modifier.clip(LocalAppStyle.current.cardShape)
                     ) {
                         tabs.forEachIndexed { index, title ->
                             Tab(
@@ -298,8 +298,12 @@ fun PlaylistsDialog(
         DeletePlaylistConfirmDialog(
             playlist = target,
             onDismiss = { playlistToDelete = null },
-            onConfirm = {
-                viewModel.deleteLocalPlaylist(target.id, deleteDownloadedTracks = true)
+            onConfirm = { deletePlaylist, deleteAllTracks ->
+                viewModel.applyLocalPlaylistRemoval(
+                    playlistId = target.id,
+                    deletePlaylist = deletePlaylist,
+                    deleteDownloadedTracks = deleteAllTracks
+                )
                 playlistToDelete = null
             }
         )

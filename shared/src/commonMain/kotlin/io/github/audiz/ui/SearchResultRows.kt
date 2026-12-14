@@ -4,6 +4,7 @@ package io.github.audiz.ui
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.FilterQuality
@@ -42,7 +43,9 @@ import io.github.audiz.models.FullTrackInfo
 private val CompactButtonSize = 28.dp
 
 /** 1 234 → «1,2 тыс.», 2 811 657 → «2,8 млн». */
-internal fun formatCompactCount(value: Int): String = when {
+internal fun formatCompactCount(value: Int): String = formatCompactCount(value.toLong())
+
+internal fun formatCompactCount(value: Long): String = when {
     value >= 1_000_000 -> "${value / 1_000_000},${(value % 1_000_000) / 100_000} млн"
     value >= 10_000 -> "${value / 1_000} тыс."
     value >= 1_000 -> "${value / 1_000},${(value % 1_000) / 100} тыс."
@@ -73,10 +76,18 @@ internal fun RowCoverThumb(
     modifier: Modifier = Modifier,
 ) {
     val bitmap = rememberCoverBitmap(coverUrl, 200)
+    val shape = if (
+        type == ContentType.ARTIST &&
+        LocalAppStyle.current.style == AppInterfaceStyle.ORIGINAL
+    ) {
+        CircleShape
+    } else {
+        LocalAppStyle.current.coverShape
+    }
     Box(
         modifier = modifier
             .size(size)
-            .clip(RoundedCornerShape(if (type == ContentType.ARTIST) size / 2 else 8.dp))
+            .clip(shape)
             .background(MaterialTheme.colorScheme.surfaceContainerHighest),
         contentAlignment = Alignment.Center,
     ) {
@@ -106,16 +117,31 @@ internal fun CompactEntityRow(
     coverType: ContentType = ContentType.ALBUM,
     trailing: (@Composable () -> Unit)? = null
 ) {
-    val shape = RoundedCornerShape(12.dp)
+    val tokens = LocalAppStyle.current
+    val shape = tokens.cardShape
     Row(
         modifier = modifier
             .fillMaxWidth()
             .clip(shape)
-            .background(typeColor.copy(alpha = 0.14f))
-            .border(0.5.dp, typeColor.copy(alpha = 0.28f), shape)
+            .background(
+                if (tokens.style == AppInterfaceStyle.ORIGINAL) {
+                    typeColor.copy(alpha = 0.14f)
+                } else {
+                    appCardColor()
+                }
+            )
+            .border(
+                width = if (tokens.style == AppInterfaceStyle.ORIGINAL) 0.5.dp else tokens.cardBorderWidth,
+                color = if (tokens.style == AppInterfaceStyle.ORIGINAL) {
+                    typeColor.copy(alpha = 0.28f)
+                } else {
+                    MaterialTheme.colorScheme.primary.copy(alpha = tokens.cardBorderAlpha)
+                },
+                shape = shape,
+            )
             .pointerHoverIcon(PointerIcon.Hand)
             .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .padding(horizontal = 12.dp, vertical = if (tokens.compactRows) 7.dp else 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         RowCoverThumb(coverUrl = coverUrl, type = coverType, size = 44.dp)
@@ -172,16 +198,24 @@ internal fun CompactTrackRow(
     val artists = track.artists.joinToString { it.name }
     val album = track.albums.firstOrNull()?.title?.takeIf { it.isNotBlank() }
 
-    val cardShape = RoundedCornerShape(12.dp)
+    val tokens = LocalAppStyle.current
+    val cardShape = tokens.cardShape
     Column(
         modifier = modifier
             .fillMaxWidth()
             .clip(cardShape)
             .background(
                 if (state.isActive) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                else if (tokens.style == AppInterfaceStyle.ORIGINAL) {
+                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                } else appCardColor()
             )
-            .padding(horizontal = 12.dp, vertical = 10.dp)
+            .border(
+                tokens.cardBorderWidth,
+                MaterialTheme.colorScheme.primary.copy(alpha = tokens.cardBorderAlpha),
+                cardShape,
+            )
+            .padding(horizontal = 12.dp, vertical = if (tokens.compactRows) 7.dp else 10.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             RowCoverThumb(coverUrl = track.coverUri, type = ContentType.TRACK, size = 44.dp)

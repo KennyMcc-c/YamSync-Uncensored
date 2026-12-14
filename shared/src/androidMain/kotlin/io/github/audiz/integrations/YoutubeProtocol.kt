@@ -50,12 +50,34 @@ internal object YoutubeProtocol {
             .put("age_limit", raw.optInt("age_limit")).put("live", raw.optBoolean("is_live") || raw.optString("live_status") in setOf("is_live", "is_upcoming"))
             .put("available", raw.optString("availability") !in setOf("private", "premium_only", "subscriber_only"))
     }
+    /**
+     * Обычно yt-dlp помещает выбранный audio-only формат в корень JSON. Для
+     * ответов с requested_formats/formats выбираем прямую HTTPS-дорожку без
+     * видео, сохраняя предпочтение M4A и более высокого битрейта.
+     */
+    fun selectedAudioFormat(result: JSONObject): JSONObject? {
+        if (result.optString("url").startsWith("https://")) return result
+        val candidates = listOf("requested_formats", "formats").flatMap { key ->
+            val array = result.optJSONArray(key) ?: JSONArray()
+            (0 until array.length()).mapNotNull { array.optJSONObject(it) }
+        }.filter { format ->
+            val videoCodec = format.optString("vcodec")
+            format.optString("url").startsWith("https://") &&
+                (videoCodec.isBlank() || videoCodec == "none") && !format.optBoolean("has_drm")
+        }
+        return candidates.maxWithOrNull(
+            compareBy<JSONObject> { it.optString("ext").equals("m4a", ignoreCase = true) }
+                .thenBy { it.optDouble("abr", it.optDouble("tbr", 0.0)) }
+        )
+    }
+
     fun error(message: String): Pair<String, String> {
         val text = message.lowercase(Locale.ROOT)
         return when {
             "age-restrict" in text || "confirm your age" in text || "age-verif" in text || "age verification" in text -> "age_restricted" to "Видео 18+: нужен аккаунт с подтверждённым возрастом"
             "private video" in text || "video is private" in text || "private playlist" in text || "members-only" in text || "premium-only" in text -> "account_required" to "Видео требует аккаунт с доступом к нему"
-            "not a bot" in text || "sign in" in text || "cookies" in text -> "login_required" to "YouTube требует вход или проверку сессии. Попробуйте встроенный клиент в настройках"
+            "not a bot" in text -> "login_required" to "YouTube включил anti-bot-проверку для текущего IP. QuickJS её не снимает; попробуйте другой VPN-сервер или встроенный клиент"
+            "sign in" in text || "cookies" in text -> "login_required" to "YouTube требует вход или проверку сессии. Попробуйте встроенный клиент в настройках"
             "po token" in text || "po_token" in text -> "po_token" to "YouTube требует PO-токен; обновите yt-dlp или проверьте настройки доступа"
             "challenge" in text || "javascript" in text -> "js_challenge" to "Не удалось пройти JS-проверку YouTube; обновите yt-dlp"
             "429" in text || "too many requests" in text -> "rate_limit" to "YouTube ограничил запросы; повторите позже"

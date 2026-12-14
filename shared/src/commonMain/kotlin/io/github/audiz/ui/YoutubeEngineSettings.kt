@@ -7,6 +7,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import io.github.audiz.fckcensor.YoutubeEngines
 import io.github.audiz.fckcensor.YtmFallback
+import io.github.audiz.loadAppConfig
 import io.github.audiz.saveAppConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -17,6 +18,9 @@ internal fun YoutubeEngineSettings() {
     val scope = rememberCoroutineScope()
     var builtin by remember { mutableStateOf(YoutubeEngines.useBuiltinAudio) }
     var version by remember { mutableStateOf(engine.version) }
+    var updateChannel by remember {
+        mutableStateOf(loadAppConfig("yamsync_youtube_update_channel").takeIf { it == "nightly" } ?: "stable")
+    }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -39,15 +43,37 @@ internal fun YoutubeEngineSettings() {
         }
         Text(
             if (builtin) "Клиент использует InnerTube. Для обработки подписи ссылки он может обращаться к сервису PipePipe."
-            else "yt-dlp выбирает лучшую доступную дорожку M4A. Первый запуск может занять несколько секунд.",
+            else "yt-dlp предпочитает M4A и использует встроенный QuickJS для JS-проверок. Это не VPN и не обход anti-bot/IP-ограничений; при их срабатывании может понадобиться другой сетевой путь. Первый запуск может занять несколько секунд.",
             style = MaterialTheme.typography.bodySmall,
         )
+        if (!builtin) {
+            Text("Канал обновления yt-dlp", style = MaterialTheme.typography.labelLarge)
+            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                listOf("stable" to "Stable", "nightly" to "Nightly").forEachIndexed { index, (key, label) ->
+                    SegmentedButton(
+                        selected = updateChannel == key,
+                        enabled = !busy,
+                        shape = SegmentedButtonDefaults.itemShape(index, 2),
+                        onClick = {
+                            updateChannel = key
+                            saveAppConfig("yamsync_youtube_update_channel", key)
+                        },
+                    ) { Text(label) }
+                }
+            }
+            Text(
+                if (updateChannel == "nightly") "Nightly содержит свежие исправления extractor, но может быть менее стабильным."
+                else "Stable — рекомендуемый канал. Nightly можно выбрать при свежей несовместимости YouTube.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
         TextButton(enabled = !busy, onClick = {
             busy = true
             message = ""
             scope.launch {
                 try {
-                    version = engine.update()
+                    version = engine.update(updateChannel)
                     message = "Установлена версия $version"
                 } catch (e: CancellationException) {
                     throw e

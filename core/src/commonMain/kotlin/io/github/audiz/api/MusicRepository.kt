@@ -35,7 +35,11 @@ class MusicRepository(
     val playlistsClient: PlaylistsClient = PlaylistsClient(context, searchClient),
     val mediaStreamClient: MediaStreamClient = MediaStreamClient(context),
     val ynisonService: YnisonService = YnisonService(context.client),
-    val waveClient: WaveClient = WaveClient(context, ynisonService)
+    val waveClient: WaveClient = WaveClient(context, ynisonService),
+    val lyricsClient: LyricsClient = LyricsClient(context),
+    val trackInfoClient: TrackInfoClient = TrackInfoClient(context) { text ->
+        lyricsClient.translateText(text, targetLang = "ru")
+    },
 ) {
     fun getAccessToken(): String = context.accessToken
 
@@ -134,6 +138,15 @@ class MusicRepository(
     suspend fun getHistoryTrackIds(): List<String> =
         playlistsClient.getHistoryTrackIds()
 
+    suspend fun getLatestHistoryCoverUri(): String? {
+        val (inlineCover, firstTrackId) = playlistsClient.getLatestHistoryPreview()
+        if (!inlineCover.isNullOrBlank()) return inlineCover
+        if (firstTrackId.isNullOrBlank()) return null
+        val details = getTracksDetails(listOf(firstTrackId))
+        val track = details.result?.firstOrNull() ?: return null
+        return track.coverUri?.takeIf { it.isNotBlank() }
+    }
+
     suspend fun downloadTrackAudio(
         trackId: String,
         quality: String = "1",
@@ -148,7 +161,8 @@ class MusicRepository(
                 return io.github.audiz.fckcensor.YoutubeRecovery.attempt("Загрузка", { engine.download(videoId) }) {
                     val stream = io.github.audiz.fckcensor.UncensorSources.builtInAudio(videoId)
                         ?: error("Аудио недоступно через InnerTube")
-                    val size = stream.contentLength ?: mediaStreamClient.fetchContentSize(stream.url) ?: 0L
+                    val size = stream.contentLength
+                        ?: mediaStreamClient.fetchContentSize(stream.url, stream.userAgent) ?: 0L
                     check(size in 1L..(48L * 1024 * 1024)) { "Неизвестный размер или файл больше 48 МБ" }
                     val meta = io.github.audiz.fckcensor.YtmFallback.directStreamMeta(stream, size)
                     val bytes = fetchDecodedAudio(meta)
@@ -172,8 +186,13 @@ class MusicRepository(
             val pinnedOverride = io.github.audiz.fckcensor.YtmFallback.getOverride(trackId) != null
             val meta = (if (pinnedOverride) null else io.github.audiz.fckcensor.FckCensorSpoofer
                 .replacementStreamMeta(trackId) { url -> mediaStreamClient.fetchContentSize(url) })
-                ?: io.github.audiz.fckcensor.YtmFallback
-                    .resolve(trackId, allowDeezerPreview = false) { url -> mediaStreamClient.fetchContentSize(url) }
+                ?: io.github.audiz.fckcensor.YtmFallback.resolve(
+                    trackId,
+                    allowDeezerPreview = false,
+                    fetchSizeWithHeaders = { url, userAgent ->
+                        mediaStreamClient.fetchContentSize(url, userAgent)
+                    },
+                ) { url -> mediaStreamClient.fetchContentSize(url) }
             if (meta != null) {
                 return fetchReplacementAudio(trackId, meta)
             }
@@ -202,7 +221,23 @@ class MusicRepository(
                 "Трек скачивается с торрента"
             )
         }
-        return mediaStreamClient.downloadTrackAudio(trackId, quality, customTimestamp)
+        try {
+            return mediaStreamClient.downloadTrackAudio(trackId, quality, customTimestamp)
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (error: io.github.audiz.fckcensor.UncensoredSourceUnavailableException) {
+            throw error
+        } catch (error: Exception) {
+            val restored = io.github.audiz.fckcensor.DeletedTrackRestore.findRestoreMeta(trackId) { url ->
+                mediaStreamClient.fetchContentSize(url)
+            }
+            if (restored != null) {
+                return DownloadedTrackAudio(
+                    result = fetchDecodedAudio(restored), type = restored.codec, bitrate = restored.bitrate,
+                )
+            }
+            throw error
+        }
     }
 
     private suspend fun fetchReplacementAudio(
@@ -227,6 +262,9 @@ class MusicRepository(
                 val freshMeta = io.github.audiz.fckcensor.YtmFallback.resolve(
                     trackId,
                     allowDeezerPreview = false,
+                    fetchSizeWithHeaders = { url, userAgent ->
+                        mediaStreamClient.fetchContentSize(url, userAgent)
+                    },
                 ) { url -> mediaStreamClient.fetchContentSize(url) }
                 freshMeta?.let { downloaded(it, fetchDecodedAudio(it)) }
             },
@@ -294,8 +332,12 @@ class MusicRepository(
                 ?.let { return it }
         }
         // FckCensor: фолбэк на YouTube Music для цензурных треков вне списка
-        io.github.audiz.fckcensor.YtmFallback
-            .resolve(trackId) { url -> mediaStreamClient.fetchContentSize(url) }
+        io.github.audiz.fckcensor.YtmFallback.resolve(
+            trackId,
+            fetchSizeWithHeaders = { url, userAgent ->
+                mediaStreamClient.fetchContentSize(url, userAgent)
+            },
+        ) { url -> mediaStreamClient.fetchContentSize(url) }
             ?.let { return it }
         // FckCensor: при ручном выборе источника НЕ откатываемся на зацензуренный
         // оригинал — бросаем ошибку, плеер перезапросит свежую ссылку источника.
@@ -333,7 +375,17 @@ class MusicRepository(
                 "Трек воспроизводится с торрента"
             )
         }
-        return mediaStreamClient.getTrackStreamMeta(trackId, quality, customTimestamp)
+        try {
+            return mediaStreamClient.getTrackStreamMeta(trackId, quality, customTimestamp)
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (error: io.github.audiz.fckcensor.UncensoredSourceUnavailableException) {
+            throw error
+        } catch (error: Exception) {
+            return io.github.audiz.fckcensor.DeletedTrackRestore.findRestoreMeta(trackId) { url ->
+                mediaStreamClient.fetchContentSize(url)
+            } ?: throw error
+        }
     }
 
     /**
@@ -345,6 +397,12 @@ class MusicRepository(
         trackId: String,
         quality: String = "1",
     ): TrackStreamMeta {
+        // CDN 403/обрыв: короткий кэш extractor тоже должен быть сброшен,
+        // иначе fresh resolve вернёт тот же уже отклонённый URL.
+        val selectedVideo = io.github.audiz.fckcensor.YtmFallback.getOverride(trackId)
+            ?.takeIf { Regex("[A-Za-z0-9_-]{11}").matches(it) }
+            ?: io.github.audiz.fckcensor.YtmCatalog.videoIdOf(trackId)
+        selectedVideo?.let { io.github.audiz.fckcensor.YoutubeEngines.installed?.noteStreamFailure(it) }
         io.github.audiz.fckcensor.YtmFallback.invalidate(trackId)
         return getTrackStreamMeta(trackId, quality)
     }
@@ -452,4 +510,63 @@ class MusicRepository(
             changeReason = changeReason,
             playId = playId
         )
+
+    suspend fun fetchTrackLyrics(
+        yandexTrackId: String?,
+        title: String,
+        artist: String,
+        album: String? = null,
+        durationMs: Long = 0L,
+    ): TrackLyrics? = lyricsClient.fetchOnlineLyrics(
+        yandexTrackId = yandexTrackId,
+        title = title,
+        artist = artist,
+        album = album,
+        durationMs = durationMs,
+    )
+
+    suspend fun fetchTrackLyricsVariants(
+        yandexTrackId: String?,
+        title: String,
+        artist: String,
+        album: String? = null,
+        durationMs: Long = 0L,
+    ): List<TrackLyrics> = lyricsClient.fetchOnlineLyricsVariants(
+        yandexTrackId = yandexTrackId,
+        title = title,
+        artist = artist,
+        album = album,
+        durationMs = durationMs,
+    )
+
+    suspend fun translateLyrics(
+        lyrics: TrackLyrics,
+        artist: String = "",
+        title: String = "",
+        targetLang: String = "ru",
+    ): TrackLyrics? = lyricsClient.translateLyrics(lyrics, artist = artist, title = title, targetLang = targetLang)
+
+    suspend fun fetchTrackExtendedInfo(
+        yandexTrackId: String?,
+        title: String,
+        artistName: String,
+        artists: List<FullArtistInfo>,
+        coverUri: String?,
+        durationMs: Long,
+        bitrate: Int?,
+        localFilePath: String?,
+        playlists: List<String>,
+        allowTranslation: Boolean = true,
+    ): TrackExtendedInfo = trackInfoClient.fetchTrackExtendedInfo(
+        yandexTrackId = yandexTrackId,
+        title = title,
+        artistName = artistName,
+        artists = artists,
+        coverUri = coverUri,
+        durationMs = durationMs,
+        bitrate = bitrate,
+        localFilePath = localFilePath,
+        playlists = playlists,
+        allowTranslation = allowTranslation,
+    )
 }

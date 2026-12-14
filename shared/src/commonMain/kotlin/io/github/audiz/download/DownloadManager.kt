@@ -244,6 +244,19 @@ class DownloadManager(
         }
     }
 
+    fun downloadTrack(track: FullTrackInfo) {
+        downloadTrack(
+            trackId = track.id,
+            trackTitle = track.title,
+            artistName = track.artists.joinToString { it.name },
+            albumTitle = track.albums.firstOrNull()?.title,
+            year = track.albums.firstOrNull()?.year?.toString(),
+            coverUri = track.coverUri,
+            version = track.version,
+            durationMs = track.durationMs,
+        )
+    }
+
     var albumDownloadCurrent by mutableStateOf(0)
         private set
     var albumDownloadTotal by mutableStateOf(0)
@@ -483,6 +496,13 @@ class DownloadManager(
         return localTrackResolver.isTrackDownloaded(artistName, trackTitle, trackId, version)
     }
 
+    fun isTrackDownloaded(track: FullTrackInfo): Boolean = isTrackDownloaded(
+        artistName = track.artists.joinToString { it.name },
+        trackTitle = track.title,
+        trackId = track.id,
+        version = track.version,
+    )
+
     fun getDownloadedTrackPath(
         artistName: String, trackTitle: String, trackId: String? = null, version: String? = null,
     ): String? = localTrackResolver.getDownloadedTrackPath(artistName, trackTitle, version, trackId, getSelectedQuality())
@@ -500,6 +520,7 @@ class DownloadManager(
         notifyDownloadChanged: Boolean = true,
         expectedDurationMs: Long = 0L,
         version: String? = null,
+        allowLegacyVersionFallback: Boolean = true,
     ): TrackDownloadResult {
         return try {
             val quality = getSelectedQuality()
@@ -510,6 +531,11 @@ class DownloadManager(
             val cleanTitle = LocalTrackResolver.formatTrackTitle(trackTitle, version ?: info?.version)
             val existing = withContext(DispatcherIO) {
                 val path = localTrackResolver.findLocalTrackFile(trackId, cleanArtist, cleanTitle, quality)
+                    ?: if (allowLegacyVersionFallback && !version.isNullOrBlank()) {
+                        localTrackResolver.findLocalTrackFile(trackId, cleanArtist, trackTitle, quality)
+                    } else {
+                        null
+                    }
                     ?: return@withContext null
                 val check = inspectLocalAudioFile(path)
                 val error = audioDurationMismatchError(duration, check.durationMs)

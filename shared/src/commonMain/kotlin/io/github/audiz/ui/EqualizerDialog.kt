@@ -40,6 +40,7 @@ fun EqualizerDialog(
     onDismissRequest: () -> Unit
 ) {
     val eqState by EqualizerEngine.state.collectAsState()
+    val isSpectrumEnabled by AudioVisualizer.isEnabledFlow.collectAsState()
     var selectedTab by remember(initialTab) { mutableStateOf(initialTab) }
     var presetsMenuExpanded by remember { mutableStateOf(false) }
     var latencyAuto by remember { mutableStateOf(AudioVisualizer.isLatencyAuto) }
@@ -50,8 +51,8 @@ fun EqualizerDialog(
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         Surface(
-            shape = RoundedCornerShape(16.dp),
-            color = MaterialTheme.colorScheme.surface,
+            shape = LocalAppStyle.current.cardShape,
+            color = appCardColor(),
             tonalElevation = 8.dp,
             modifier = Modifier
                 .fillMaxWidth()
@@ -199,7 +200,7 @@ fun EqualizerDialog(
                                 OutlinedButton(
                                     onClick = { if (eqState.isEnabled) presetsMenuExpanded = true },
                                     enabled = eqState.isEnabled,
-                                    shape = RoundedCornerShape(8.dp),
+                                    shape = LocalAppStyle.current.buttonShape,
                                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
@@ -253,7 +254,7 @@ fun EqualizerDialog(
                         }
 
                         Card(
-                            shape = RoundedCornerShape(12.dp),
+                            shape = LocalAppStyle.current.buttonShape,
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)),
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -307,7 +308,7 @@ fun EqualizerDialog(
                         }
 
                         Surface(
-                            shape = RoundedCornerShape(10.dp),
+                            shape = LocalAppStyle.current.buttonShape,
                             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -352,7 +353,7 @@ fun EqualizerDialog(
                                 }
                                 FilledTonalButton(
                                     onClick = { selectedTab = 1 },
-                                    shape = RoundedCornerShape(8.dp),
+                                    shape = LocalAppStyle.current.buttonShape,
                                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
                                 ) {
                                     Text("Срезы →", fontSize = 11.sp)
@@ -362,7 +363,7 @@ fun EqualizerDialog(
 
                     } else {
                         Card(
-                            shape = RoundedCornerShape(12.dp),
+                            shape = LocalAppStyle.current.buttonShape,
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)),
                             modifier = Modifier.fillMaxWidth().alpha(if (eqState.isEnabled) 1f else 0.4f)
                         ) {
@@ -400,7 +401,7 @@ fun EqualizerDialog(
                         }
 
                         Card(
-                            shape = RoundedCornerShape(12.dp),
+                            shape = LocalAppStyle.current.buttonShape,
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)),
                             modifier = Modifier.fillMaxWidth().alpha(if (eqState.isEnabled) 1f else 0.4f)
                         ) {
@@ -467,7 +468,7 @@ fun EqualizerDialog(
                                             onClick = { EqualizerEngine.setHpfCutoff(freq) },
                                             label = { Text(label, fontSize = 11.sp) },
                                             enabled = eqState.isEnabled,
-                                            shape = RoundedCornerShape(8.dp)
+                                            shape = LocalAppStyle.current.buttonShape
                                         )
                                     }
                                 }
@@ -475,7 +476,7 @@ fun EqualizerDialog(
                         }
 
                         Card(
-                            shape = RoundedCornerShape(12.dp),
+                            shape = LocalAppStyle.current.buttonShape,
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)),
                             modifier = Modifier.fillMaxWidth().alpha(if (eqState.isEnabled) 1f else 0.4f)
                         ) {
@@ -542,108 +543,110 @@ fun EqualizerDialog(
                                             onClick = { EqualizerEngine.setLpfCutoff(freq) },
                                             label = { Text(label, fontSize = 11.sp) },
                                             enabled = eqState.isEnabled,
-                                            shape = RoundedCornerShape(8.dp)
+                                            shape = LocalAppStyle.current.buttonShape
                                         )
                                     }
                                 }
                             }
                         }
 
-                        Card(
-                            shape = RoundedCornerShape(12.dp),
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                        if (isSpectrumEnabled) {
+                            Card(
+                                shape = LocalAppStyle.current.buttonShape,
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)),
+                                modifier = Modifier.fillMaxWidth()
                             ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    Column(modifier = Modifier.weight(1f).padding(end = 6.dp)) {
-                                        Text(
-                                            text = "Синхронизация спектра (Задержка)",
-                                            style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                        Text(
-                                            text = "Устраняет опережение эквалайзера перед звуком",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            fontSize = 11.sp
-                                        )
-                                    }
-                                    Surface(
-                                        shape = RoundedCornerShape(6.dp),
-                                        color = if (latencyAuto || latencyMs.roundToInt() > 0) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Text(
-                                            text = when {
-                                                latencyAuto -> "Авто (${latencyMs.roundToInt()} мс)"
-                                                latencyMs.roundToInt() <= 0 -> "Выкл (0 мс)"
-                                                else -> "${latencyMs.roundToInt()} мс"
-                                            },
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            style = MaterialTheme.typography.labelMedium,
-                                            fontWeight = FontWeight.Bold,
-                                            color = if (latencyAuto || latencyMs.roundToInt() > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                        )
+                                        Column(modifier = Modifier.weight(1f).padding(end = 6.dp)) {
+                                            Text(
+                                                text = "Синхронизация спектра (Задержка)",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                            Text(
+                                                text = "Устраняет опережение эквалайзера перед звуком",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                fontSize = 11.sp
+                                            )
+                                        }
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = if (latencyAuto || latencyMs.roundToInt() > 0) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant
+                                        ) {
+                                            Text(
+                                                text = when {
+                                                    latencyAuto -> "Авто (${latencyMs.roundToInt()} мс)"
+                                                    latencyMs.roundToInt() <= 0 -> "Выкл (0 мс)"
+                                                    else -> "${latencyMs.roundToInt()} мс"
+                                                },
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (latencyAuto || latencyMs.roundToInt() > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
                                     }
-                                }
 
-                                Slider(
-                                    value = latencyMs,
-                                    onValueChange = {
-                                        val snapped = (it / 10f).roundToInt() * 10f
-                                        latencyMs = snapped
-                                        latencyAuto = false
-                                        AudioVisualizer.latencyCompensationMs = snapped.toLong()
-                                    },
-                                    valueRange = 0f..350f,
-                                    steps = 34,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    val presets = listOf(
-                                        0f to "0 мс (Выкл)",
-                                        80f to "80 мс",
-                                        140f to "140 мс",
-                                        200f to "200 мс (BT)",
-                                        280f to "280 мс"
-                                    )
-                                    FilterChip(
-                                        selected = latencyAuto,
-                                        onClick = {
-                                            latencyAuto = true
-                                            AudioVisualizer.latencyCompensationMs = AudioVisualizer.LATENCY_AUTO
-                                            latencyMs = AudioVisualizer.effectiveLatencyMs.toFloat()
+                                    Slider(
+                                        value = latencyMs,
+                                        onValueChange = {
+                                            val snapped = (it / 10f).roundToInt() * 10f
+                                            latencyMs = snapped
+                                            latencyAuto = false
+                                            AudioVisualizer.latencyCompensationMs = snapped.toLong()
                                         },
-                                        label = { Text("Авто", fontSize = 11.sp) },
-                                        shape = RoundedCornerShape(8.dp),
-                                        modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)
+                                        valueRange = 0f..350f,
+                                        steps = 34,
+                                        modifier = Modifier.fillMaxWidth()
                                     )
-                                    presets.forEach { (presetMs, label) ->
-                                        val isSelected = !latencyAuto && kotlin.math.abs(latencyMs - presetMs) < 5f
-                                        FilterChip(
-                                            selected = isSelected,
-                                            onClick = {
-                                                latencyMs = presetMs
-                                                latencyAuto = false
-                                                AudioVisualizer.latencyCompensationMs = presetMs.toLong()
-                                            },
-                                            label = { Text(label, fontSize = 11.sp) },
-                                            shape = RoundedCornerShape(8.dp)
+
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        val presets = listOf(
+                                            0f to "0 мс (Выкл)",
+                                            80f to "80 мс",
+                                            140f to "140 мс",
+                                            200f to "200 мс (BT)",
+                                            280f to "280 мс"
                                         )
+                                        FilterChip(
+                                            selected = latencyAuto,
+                                            onClick = {
+                                                latencyAuto = true
+                                                AudioVisualizer.latencyCompensationMs = AudioVisualizer.LATENCY_AUTO
+                                                latencyMs = AudioVisualizer.effectiveLatencyMs.toFloat()
+                                            },
+                                            label = { Text("Авто", fontSize = 11.sp) },
+                                            shape = LocalAppStyle.current.buttonShape,
+                                            modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)
+                                        )
+                                        presets.forEach { (presetMs, label) ->
+                                            val isSelected = !latencyAuto && kotlin.math.abs(latencyMs - presetMs) < 5f
+                                            FilterChip(
+                                                selected = isSelected,
+                                                onClick = {
+                                                    latencyMs = presetMs
+                                                    latencyAuto = false
+                                                    AudioVisualizer.latencyCompensationMs = presetMs.toLong()
+                                                },
+                                                label = { Text(label, fontSize = 11.sp) },
+                                                shape = LocalAppStyle.current.buttonShape
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -655,7 +658,7 @@ fun EqualizerDialog(
                         ) {
                             OutlinedButton(
                                 onClick = { selectedTab = 0 },
-                                shape = RoundedCornerShape(8.dp),
+                                shape = LocalAppStyle.current.buttonShape,
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                             ) {
                                 Text("← Назад к 10 полосам", fontSize = 12.sp)
@@ -671,7 +674,7 @@ fun EqualizerDialog(
                 ) {
                     Button(
                         onClick = onDismissRequest,
-                        shape = RoundedCornerShape(10.dp),
+                        shape = LocalAppStyle.current.buttonShape,
                         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp)
                     ) {
                         Text("Готово")

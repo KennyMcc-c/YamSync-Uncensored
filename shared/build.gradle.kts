@@ -20,6 +20,16 @@ kotlin {
         iosTarget.binaries.framework {
             baseName = "ComposeApp"
             isStatic = true
+            binaryOption("bundleId", "io.github.audiz.ComposeApp")
+            if (optimized) {
+                // Межпроцедурный анализ статических инициализаторов в K/N LTO строит гигантские BitSet
+                // для Compose Multiplatform и падает с Java heap OOM на 7 ГБ CI-раннерах.
+                linkTaskProvider.configure {
+                    toolOptions.freeCompilerArgs.add(
+                        "-Xdisable-phases=RemoveRedundantCallsToStaticInitializersPhase"
+                    )
+                }
+            }
         }
     }
 
@@ -65,27 +75,33 @@ kotlin {
         jvmMain {
             dependencies {
                 implementation(libs.kotlinx.coroutinesSwing)
+                // Вызовы Objective-C (MediaPlayer.framework) для медиаклавиш macOS
+                implementation("net.java.dev.jna:jna:5.16.0")
                 // MP3 playback fallback
                 implementation("javazoom:jlayer:1.0.1")
                 // FLAC playback fallback
                 implementation("org.jflac:jflac-codec:1.5.2")
 
-                // JavaFX Media (AAC, M4A, MP3, WAV) for Windows, Linux, macOS
+                // JavaFX Media (AAC, M4A, MP3, WAV) — подключаем нативные артефакты только текущей ОС сборки
                 val javafxVersion = "21.0.6"
-                implementation("org.openjfx:javafx-base:$javafxVersion")
-                implementation("org.openjfx:javafx-graphics:$javafxVersion")
-                implementation("org.openjfx:javafx-media:$javafxVersion")
-                for (platform in listOf("win", "linux", "mac")) {
-                    implementation("org.openjfx:javafx-base:$javafxVersion:$platform")
-                    implementation("org.openjfx:javafx-graphics:$javafxVersion:$platform")
-                    implementation("org.openjfx:javafx-media:$javafxVersion:$platform")
+                val osName = System.getProperty("os.name").lowercase()
+                val osArch = System.getProperty("os.arch").lowercase()
+                val isArm64 = osArch.contains("aarch64") || osArch.contains("arm64")
+                val javafxPlatform = when {
+                    osName.contains("win") -> "win"
+                    osName.contains("mac") || osName.contains("darwin") -> if (isArm64) "mac-aarch64" else "mac"
+                    else -> if (isArm64) "linux-aarch64" else "linux"
                 }
+                implementation("org.openjfx:javafx-base:$javafxVersion:$javafxPlatform")
+                implementation("org.openjfx:javafx-graphics:$javafxVersion:$javafxPlatform")
+                implementation("org.openjfx:javafx-media:$javafxVersion:$javafxPlatform")
             }
         }
 
         androidMain {
             dependencies {
                 implementation("androidx.activity:activity-compose:1.9.0")
+                implementation("androidx.media3:media3-exoplayer:1.5.1")
                 // Торрент-стриминг «с торрента»: libtorrent 2.1 (frostwire),
                 // все ABI в одном AAR. R8-правила внутри AAR (minify выключен, но на будущее).
                 implementation("com.frostwire:jlibtorrent-android:2.1.3.1")

@@ -230,6 +230,7 @@ object YtmFallback {
                     bitrate = o["br"]?.jsonPrimitive?.intOrNull,
                     totalSizeBytes = persistedSize,
                     encrypted = false,
+                    sourceId = o["source"]?.jsonPrimitive?.contentOrNull,
                     userAgent = o["ua"]?.jsonPrimitive?.contentOrNull,
                 )
                 matchCache.putIfAbsent(id, meta to exp)
@@ -258,6 +259,7 @@ object YtmFallback {
                         put("codec", meta.codec)
                         put("br", meta.bitrate ?: 0)
                         put("size", meta.totalSizeBytes)
+                        meta.sourceId?.let { put("source", it) }
                         meta.userAgent?.let { put("ua", it) }
                         put("exp", p.second)
                     }
@@ -272,6 +274,7 @@ object YtmFallback {
     suspend fun resolve(
         trackId: String,
         allowDeezerPreview: Boolean = true,
+        fetchSizeWithHeaders: (suspend (String, String?) -> Long?)? = null,
         fetchSize: suspend (String) -> Long?,
     ): TrackStreamMeta? {
         if (!enabled) return null
@@ -299,7 +302,7 @@ object YtmFallback {
                 else -> {
                     val lock = resolveLocks.getOrPut(trackId + "#ov") { Mutex() }
                     return lock.withLock {
-                        resolveForcedSelection(trackId, ov, fetchSize)
+                        resolveForcedSelection(trackId, ov, fetchSize, fetchSizeWithHeaders)
                     }
                 }
             }
@@ -315,7 +318,7 @@ object YtmFallback {
         // другого трека не запускается. Нет потока — честный null.
         if (YtmCatalog.isYtmTrackId(trackId)) {
             val ytmLock = resolveLocks.getOrPut("$trackId#ytm") { Mutex() }
-            return ytmLock.withLock { resolveYtmDirect(trackId, fetchSize) }
+            return ytmLock.withLock { resolveYtmDirect(trackId, fetchSize, fetchSizeWithHeaders) }
         }
 
         // Треки Deezer — тоже только напрямую с Deezer, без внешнего подбора:
@@ -350,8 +353,15 @@ object YtmFallback {
             )
             onReplacement?.invoke("«${contextFor(trackId)?.title ?: realId}» → YM Liberty")
             matchCache[trackId] = meta to (now + MATCH_TTL_MS)
+            persistCache()
             meta
         }
+    }
+
+    /** Зафиксировать сбой для диагностики; повторный запуск получит свежую ссылку через invalidate. */
+    fun noteSourceFailure(trackId: String) {
+        val source = matchCache[trackId]?.first?.sourceId ?: return
+        CoreLogger.d("YtmFallback", "Источник $source для $trackId отметил сбой воспроизведения")
     }
 
     /** Сбросить кэш резолва трека (смена оверрайда, недоступность потока). */
@@ -373,8 +383,9 @@ object YtmFallback {
         trackId: String,
         videoId: String,
         fetchSize: suspend (String) -> Long?,
+        fetchSizeWithHeaders: (suspend (String, String?) -> Long?)? = null,
         streamResolve: suspend () -> TrackStreamMeta? = {
-            resolveForced(trackId, videoId, fetchSize)
+            resolveForced(trackId, videoId, fetchSize, fetchSizeWithHeaders)
         },
     ): TrackStreamMeta? {
         streamResolve()?.let { return it }
@@ -398,7 +409,7 @@ object YtmFallback {
     suspend fun inspectVersion(key: String, client: io.github.audiz.api.MediaStreamClient, quality: String): VersionAudio? {
         val meta = when {
             DeezerClient.deezerIdOf(key) != null ->
-                resolveDzOriginal(key, client::fetchContentSize, allowPreview = false) ?: return null
+                resolveDzOriginal(key, { url -> client.fetchContentSize(url) }, allowPreview = false) ?: return null
             key.startsWith("ym:") -> client.getTrackStreamMeta(key.substringAfter(':'), quality)
             else -> {
                 val stream = UncensorSources.streamAny(key) ?: return null
@@ -415,27 +426,46 @@ object YtmFallback {
             val meta = directStreamMeta(audio.video, audio.bytes).copy(sourceId = audio.key)
             val key = "${canonicalOverrideKey(trackId)}#ov:${audio.key}"
             matchCache[key] = meta to (currentTimeMillis() + MATCH_TTL_MS)
+            persistCache()
         }
         setOverride(trackId, audio.key)
+    }
+
+    private suspend fun externalAudioSize(
+        stream: YtmMatcher.AudioStream,
+        fetchSize: suspend (String) -> Long?,
+        fetchSizeWithHeaders: (suspend (String, String?) -> Long?)?,
+    ): Long {
+        stream.contentLength?.takeIf { it > 0L }?.let { return it }
+        val probed = if (fetchSizeWithHeaders != null) {
+            fetchSizeWithHeaders(stream.url, stream.userAgent)
+        } else {
+            fetchSize(stream.url)
+        }
+        return probed ?: 0L
     }
 
     private suspend fun resolveForced(
         trackId: String,
         videoId: String,
         fetchSize: suspend (String) -> Long?,
+        fetchSizeWithHeaders: (suspend (String, String?) -> Long?)? = null,
     ): TrackStreamMeta? {
         // Отдельный ключ кэша: иначе устаревший авто-резолв перебил бы
         // только что выбранный пользователем источник (кэш авто 4 ч).
         val cacheKey = "${canonicalOverrideKey(trackId)}#ov:$videoId"
         val now = currentTimeMillis()
         matchCache[cacheKey]?.let { (cached, expiresAt) ->
-            if (expiresAt > now && cached != null) return cached
+            if (expiresAt > now && cached != null) {
+                YtmCatalog.lastError = null
+                return cached
+            }
         }
         val stream = UncensorSources.streamAny(videoId) ?: run {
             CoreLogger.d("YtmFallback", "Принудительный источник недоступен: $videoId")
             return null
         }
-        val size = stream.contentLength?.takeIf { it > 0L } ?: fetchSize(stream.url) ?: 0L
+        val size = externalAudioSize(stream, fetchSize, fetchSizeWithHeaders)
         if (size <= 0L) {
             CoreLogger.d("YtmFallback", "Принудительный источник не отдал аудио-байты: $videoId")
             return null
@@ -452,6 +482,8 @@ object YtmFallback {
             userAgent = stream.userAgent,
         )
         matchCache[cacheKey] = meta to (now + MATCH_TTL_MS)
+        persistCache()
+        YtmCatalog.lastError = null
         CoreLogger.i("YtmFallback", "Принудительная замена для $trackId → $videoId")
         return meta
     }
@@ -500,24 +532,30 @@ object YtmFallback {
     private suspend fun resolveYtmDirect(
         trackId: String,
         fetchSize: suspend (String) -> Long?,
+        fetchSizeWithHeaders: (suspend (String, String?) -> Long?)? = null,
     ): TrackStreamMeta? {
         val cacheKey = "$trackId#ytm"
         val now = currentTimeMillis()
         matchCache[cacheKey]?.let { (cached, expiresAt) ->
-            if (expiresAt > now && cached != null) return cached
+            if (expiresAt > now && cached != null) {
+                YtmCatalog.lastError = null
+                return cached
+            }
         }
         val videoId = YtmCatalog.videoIdOf(trackId) ?: return null
         val stream = UncensorSources.streamAny(videoId, interactive = true) ?: run {
             CoreLogger.d("YtmFallback", "Не удалось получить аудио YouTube для $videoId")
             return null
         }
-        val size = stream.contentLength?.takeIf { it > 0L } ?: fetchSize(stream.url) ?: 0L
+        val size = externalAudioSize(stream, fetchSize, fetchSizeWithHeaders)
         if (size <= 0L) {
             YtmCatalog.lastError = "YouTube Music: ссылка открылась, но размер аудио неизвестен"
             return null
         }
         val meta = directStreamMeta(stream, size)
         matchCache[cacheKey] = meta to (now + MATCH_TTL_MS)
+        persistCache()
+        YtmCatalog.lastError = null
         CoreLogger.i("YtmFallback", "Прямой поток YouTube Music для $trackId (${stream.mimeType}, ${stream.bitrate}bps)")
         return meta
     }

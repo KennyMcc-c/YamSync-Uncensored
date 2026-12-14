@@ -41,13 +41,17 @@ fun WaveTrackCard(
     onReload: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val tokens = LocalAppStyle.current
     OutlinedCard(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
+        shape = tokens.cardShape,
         colors = CardDefaults.outlinedCardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+            containerColor = appCardColor()
         ),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f))
+        border = BorderStroke(
+            tokens.cardBorderWidth,
+            MaterialTheme.colorScheme.primary.copy(alpha = tokens.cardBorderAlpha)
+        )
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
             Row(
@@ -91,7 +95,7 @@ fun WaveTrackCard(
                 ) {
                     if (totalTracks > 0) {
                         Surface(
-                            shape = RoundedCornerShape(8.dp),
+                            shape = tokens.buttonShape,
                             color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
                             modifier = Modifier.padding(end = 4.dp)
                         ) {
@@ -133,7 +137,7 @@ fun WaveTrackCard(
                 ) {
                     Surface(
                         modifier = Modifier.size(52.dp),
-                        shape = RoundedCornerShape(10.dp),
+                        shape = tokens.coverShape,
                         color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
                     ) {
                         Box(contentAlignment = Alignment.Center) {

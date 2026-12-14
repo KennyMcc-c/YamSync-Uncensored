@@ -61,6 +61,10 @@ fun DesktopPlayerBar(
     var justCopiedShare by remember { mutableStateOf(false) }
     val displayPosition = seekPreview?.let(state::positionAt) ?: state.currentPositionMs
     val coverBitmap = rememberCoverBitmap(state.coverUri, 120)
+    val interfaceStyle = LocalAppInterfaceStyle.current
+    val styleTokens = LocalAppStyle.current
+    val playerShape = styleTokens.cardShape
+    val coverSize = if (interfaceStyle == AppInterfaceStyle.AURORA || interfaceStyle == AppInterfaceStyle.CASSETTE) 32.dp else 22.dp
 
     LaunchedEffect(justCopiedShare) {
         if (justCopiedShare) {
@@ -71,15 +75,22 @@ fun DesktopPlayerBar(
 
     ElevatedCard(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(12.dp),
-        elevation = CardDefaults.elevatedCardElevation(defaultElevation = 3.dp),
+        shape = playerShape,
+        elevation = CardDefaults.elevatedCardElevation(
+            defaultElevation = if (interfaceStyle == AppInterfaceStyle.FOCUS) 1.dp else 3.dp
+        ),
         colors = CardDefaults.elevatedCardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceColorAtElevation(3.dp),
+            containerColor = if (interfaceStyle == AppInterfaceStyle.ORIGINAL) {
+                MaterialTheme.colorScheme.surfaceColorAtElevation(3.dp)
+            } else {
+                appCardColor()
+            },
             contentColor = MaterialTheme.colorScheme.onSurface
         )
     ) {
         BoxWithConstraints(modifier = Modifier.fillMaxWidth().appWallpaper().padding(horizontal = 10.dp, vertical = 8.dp)) {
             val buttonSize = 28.dp
+            val actionIconSize = minOf(17.dp, buttonSize * 0.65f)
             val controlsInOneRow = maxWidth >= 248.dp
             val tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f)
             val primary = MaterialTheme.colorScheme.primary
@@ -96,7 +107,8 @@ fun DesktopPlayerBar(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Box(
-                            modifier = Modifier.size(22.dp).clip(RoundedCornerShape(5.dp))
+                            modifier = Modifier.size(coverSize)
+                                .clip(styleTokens.coverShape)
                                 .background(MaterialTheme.colorScheme.surfaceVariant),
                             contentAlignment = Alignment.Center
                         ) {
@@ -109,12 +121,14 @@ fun DesktopPlayerBar(
                                 )
                             } else Icon(Icons.Filled.MusicNote, null, modifier = Modifier.size(16.dp), tint = tint)
                         }
-                        NowPlayingIndicator(
-                            isPlaying = state.isActivelyPlaying,
-                            barWidth = 2.dp,
-                            barSpacing = 1.dp,
-                            maxHeight = 14.dp
-                        )
+                        if (state.isSpectrumVisualizerEnabled) {
+                            NowPlayingIndicator(
+                                isPlaying = state.isActivelyPlaying,
+                                barWidth = 2.dp,
+                                barSpacing = 1.dp,
+                                maxHeight = 14.dp
+                            )
+                        }
                         val waveRowModifier = if (state.isWave && actions.onOpenWaveThemes != null) {
                             Modifier.weight(1f)
                                 .clip(RoundedCornerShape(6.dp))
@@ -177,14 +191,26 @@ fun DesktopPlayerBar(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        DesktopVolumeControl(volume = state.volume, onVolumeChange = actions.onVolumeChange, buttonSize = buttonSize)
+                        DesktopVolumeControl(
+                            volume = state.volume,
+                            onVolumeChange = actions.onVolumeChange,
+                            buttonSize = buttonSize,
+                            shuffleIconSize = actionIconSize
+                        )
                     }
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     BouncingMarqueeText(
-                        text = state.fullTrackTitle,
-                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Normal),
+                        text = if (interfaceStyle == AppInterfaceStyle.AFTERHOURS) state.fullTrackTitle.uppercase() else state.fullTrackTitle,
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontWeight = when (interfaceStyle) {
+                                AppInterfaceStyle.AFTERHOURS, AppInterfaceStyle.CASSETTE -> FontWeight.Bold
+                                AppInterfaceStyle.CALM, AppInterfaceStyle.FOCUS -> FontWeight.SemiBold
+                                else -> FontWeight.Normal
+                            },
+                            fontSize = if (interfaceStyle == AppInterfaceStyle.CASSETTE) 15.sp else 14.sp,
+                        ),
                         modifier = Modifier.weight(1f)
                     )
                     AiTrackBadge(state.trackId, state.trackArtists)
@@ -210,6 +236,16 @@ fun DesktopPlayerBar(
                         CompactPlayerAction(
                             Icons.Filled.Shuffle, "Случайный порядок", actions.onToggleShuffle,
                             active = state.isShuffle
+                        )
+                        CompactPlayerAction(
+                            if (state.repeatMode == io.github.audiz.player.RepeatMode.TRACK) Icons.Filled.RepeatOne else Icons.Filled.Repeat,
+                            when (state.repeatMode) {
+                                io.github.audiz.player.RepeatMode.OFF -> "Повтор выключен"
+                                io.github.audiz.player.RepeatMode.QUEUE -> "Повтор очереди"
+                                io.github.audiz.player.RepeatMode.TRACK -> "Повтор трека"
+                            },
+                            actions.onToggleRepeat,
+                            active = state.repeatMode != io.github.audiz.player.RepeatMode.OFF
                         )
                         CompactPlayerAction(
                             Icons.Filled.Tune, "Эквалайзер и срезы частот", actions.onOpenEqualizer,
@@ -240,12 +276,21 @@ fun DesktopPlayerBar(
                         )
                         PlayerSaveButton(state, actions.onSaveOrManageTrack, buttonSize, iconSize = 17.dp)
                         PlayerPlaylistButton(state, actions.onAddToPlaylist, buttonSize, iconSize = 17.dp)
-                        CompactPlayerAction(
-                            if (justCopiedShare) Icons.Filled.Check else Icons.Filled.Share,
-                            if (justCopiedShare) "Ссылка скопирована" else "Поделиться треком",
-                            actions.onShareTrack?.let { share -> { share(); justCopiedShare = true } },
-                            active = justCopiedShare,
-                            isLoading = state.isSharing
+                        PlayerMoreMenuButton(
+                            isSharing = state.isSharing,
+                            justCopiedShare = justCopiedShare,
+                            hasTrack = state.hasTrackCandidate || state.trackId != null,
+                            onOpenLyrics = actions.onOpenLyrics,
+                            onOpenTrackInfo = actions.onOpenTrackInfo,
+                            onShareTrack = actions.onShareTrack?.let { share ->
+                                {
+                                    share()
+                                    justCopiedShare = true
+                                }
+                            },
+                            size = buttonSize,
+                            iconSize = 17.dp,
+                            defaultTint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 }

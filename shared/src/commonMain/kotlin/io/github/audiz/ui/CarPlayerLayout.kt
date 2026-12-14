@@ -1,6 +1,5 @@
 package io.github.audiz.ui
 
-import androidx.compose.material.icons.filled.ManageSearch
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -54,7 +53,8 @@ internal fun CarPlayerLayout(
     }
     BackHandler(enabled = isPanelOpen, onBack = closePanel)
 
-    BoxWithConstraints(modifier.fillMaxSize()) {
+    BoxWithConstraints(modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        AppStyleBackdrop()
         val canSplitHorizontally = maxWidth >= 640.dp || (maxWidth >= 480.dp && maxWidth > maxHeight)
         when {
             !isPanelOpen -> Row(Modifier.fillMaxSize()) {
@@ -142,9 +142,9 @@ private fun CarBrowserPanel(
                 .height(48.dp)
                 .pointerHoverIcon(PointerIcon.Hand),
             contentPadding = PaddingValues(horizontal = 16.dp),
-            shape = RoundedCornerShape(14.dp),
+            shape = LocalAppStyle.current.buttonShape,
             colors = ButtonDefaults.outlinedButtonColors(
-                containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.2f),
+                containerColor = appCardColor(),
                 contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
             ),
         ) {
@@ -224,14 +224,12 @@ private fun CompactFullPlayer(
                     FullPlayerContextLabel(state)
                 }
                 if (!mobileControls) {
-                    actions.onChooseVersion?.let { choose ->
-                        IconButton(
-                            onClick = choose,
-                            modifier = Modifier.size(headerButtonSize).pointerHoverIcon(PointerIcon.Hand),
-                        ) {
-                            Icon(Icons.Filled.ManageSearch, contentDescription = "Другие версии")
-                        }
-                    }
+                    PlayerRepeatButton(
+                        state = state,
+                        onToggle = actions.onToggleRepeat,
+                        size = headerButtonSize,
+                        iconSize = 24.dp,
+                    )
                 }
                 IconButton(
                     onClick = { actions.onConfigClick?.invoke() },
@@ -250,9 +248,8 @@ private fun CompactFullPlayer(
                 ) {
                     BoxWithConstraints(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
                         AnimatedPlayerCover(
-                            state, Modifier.size(minOf(maxWidth, maxHeight)),
-                            onCoverClick = actions.onPlayPause.takeIf { mobileControls },
-                            onOpenEqualizer = actions.onOpenEqualizer.takeIf { mobileControls },
+                            state = state,
+                            modifier = Modifier.size(minOf(maxWidth, maxHeight)),
                         )
                     }
                     trackInfo(Modifier.weight(1f))
@@ -263,9 +260,8 @@ private fun CompactFullPlayer(
                     contentAlignment = Alignment.Center,
                 ) {
                     AnimatedPlayerCover(
-                        state, Modifier.size(minOf(maxWidth, maxHeight)),
-                        onCoverClick = actions.onPlayPause.takeIf { mobileControls },
-                        onOpenEqualizer = actions.onOpenEqualizer.takeIf { mobileControls },
+                        state = state,
+                        modifier = Modifier.size(minOf(maxWidth, maxHeight)),
                     )
                 }
                 trackInfo(Modifier.fillMaxWidth())
@@ -290,7 +286,7 @@ private fun CompactFullPlayer(
                         volume = state.volume,
                         onVolumeChange = actions.onVolumeChange,
                         buttonSize = sideButtonSize,
-                        shuffleIconSize = sideIconSize.takeUnless { mobileControls },
+                        shuffleIconSize = sideIconSize,
                     )
                 }
             }

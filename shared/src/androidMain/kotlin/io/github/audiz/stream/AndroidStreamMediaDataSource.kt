@@ -25,10 +25,12 @@ class AndroidStreamMediaDataSource(
     private val trackId: String,
     private val quality: String,
     private val onClosed: (AndroidStreamMediaDataSource) -> Unit = {},
-    private val onMetaLoaded: ((TrackStreamMeta) -> Unit)? = null
+    private val onMetaLoaded: ((TrackStreamMeta) -> Unit)? = null,
+    private val onStreamReadFailed: () -> Unit = {},
 ) : MediaDataSource() {
 
     private val isClosed = AtomicBoolean(false)
+    private val failureNotified = AtomicBoolean(false)
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     @Volatile private var meta: TrackStreamMeta? = null
@@ -131,9 +133,11 @@ class AndroidStreamMediaDataSource(
                 else -> throw IOException("Поток оборвался до конца файла ($position из $totalSize)")
             }
         } catch (e: IOException) {
+            if (!isClosed.get() && failureNotified.compareAndSet(false, true)) onStreamReadFailed()
             throw e
         } catch (e: Exception) {
             if (isClosed.get()) return -1
+            if (failureNotified.compareAndSet(false, true)) onStreamReadFailed()
             throw IOException("Ошибка чтения потока на позиции $position", e)
         }
     }
@@ -193,7 +197,11 @@ class AndroidStreamMediaDataSource(
                         AppLogger.d("AndroidStreamMediaDataSource",
                             "Чанк $chunkIndex, попытка $attempt/$MAX_CHUNK_ATTEMPTS: ${e.message}")
                     }
-                    if (attempt == 2 && !isClosed.get()) {
+                    val cdnForbidden = generateSequence<Throwable>(e) { it.cause }
+                        .any { it.message.orEmpty().contains("403") }
+                    if ((attempt == 2 || (attempt == 1 && cdnForbidden)) && !isClosed.get()) {
+                        // CDN 403 означает протухшую подпись URL: обновляем её сразу,
+                        // не дожидаясь двух одинаковых неуспешных запросов.
                         // URL замены мог протухнуть — перезапрашиваем мету (свежий резолв)
                         val fresh = runCatching {
                             runBlocking(Dispatchers.IO) {

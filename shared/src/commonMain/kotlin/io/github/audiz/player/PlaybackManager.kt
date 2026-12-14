@@ -23,9 +23,14 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlin.concurrent.Volatile
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 
 /**
  * 🎵 Выделенный менеджер воспроизведения музыки и управления очередью треков.
@@ -52,6 +57,11 @@ class PlaybackManager(
     private val onTrackMetadataChanged: ((FullTrackInfo) -> Unit)? = null,
     private val onPlaybackConfirmed: ((String) -> Unit)? = null,
 ) {
+    private val streamReadFailureEvents = Channel<String>(Channel.CONFLATED)
+    internal val streamReadFailures = streamReadFailureEvents.receiveAsFlow()
+    private var lastStreamWarningTrackId: String? = null
+    private var lastStreamWarningAt: TimeMark? = null
+
     val upNextQueue = UpNextQueue()
     private var restoringUpNext = false
     private val queuePersistence = PlaybackQueuePersistence(scope)
@@ -127,13 +137,20 @@ class PlaybackManager(
 
     private fun playUpNextTrack(track: FullTrackInfo, source: TrackPlaySource, crossfadeMs: Long = 0L) {
         val waveIndex = waveBridge?.waveTracks?.indexOfFirst { PlaybackQueueManager.isSameTrack(it, track.id) } ?: -1
-        if (waveBridge?.isWaveMode == true && upNextQueue.state.current?.inserted == false && waveIndex >= 0) {
-            waveBridge.playWaveTrack(waveIndex, source, crossfadeMs)
-        } else {
-            playTrack(track.id, track.title, track.artists.joinToString { it.name },
-                targetAlbumId = track.albums.firstOrNull()?.id, targetCoverUri = track.coverUri,
-                isManualSelection = false, source = source, crossfadeMs = crossfadeMs, queueSelection = true)
+        val bridge = waveBridge
+        if (bridge?.isWaveMode == true && upNextQueue.state.current?.inserted == false) {
+            if (source != TrackPlaySource.PREV && PlaybackQueueManager.isSameTrack(track, bridge.getForwardWaveTrackCandidate()?.id)) {
+                bridge.playNextWaveTrack(crossfadeMs, source)
+                return
+            }
+            if (waveIndex >= 0) {
+                bridge.playWaveTrack(waveIndex, source, crossfadeMs)
+                return
+            }
         }
+        playTrack(track.id, track.title, track.artists.joinToString { it.name },
+            targetAlbumId = track.albums.firstOrNull()?.id, targetCoverUri = track.coverUri,
+            isManualSelection = false, source = source, crossfadeMs = crossfadeMs, queueSelection = true)
     }
 
     /** Сейчас играет трек из очереди «Далее», а не из исходного списка или Волны. */
@@ -144,6 +161,21 @@ class PlaybackManager(
      * [finished] = false означает, что трек не доигран (ошибка), и о завершении Волне не сообщаем.
      */
     internal fun advanceAfterTrackEnd(prevId: String? = trackId, crossfadeMs: Long, finished: Boolean = true) {
+        if (finished && repeatMode == RepeatMode.TRACK && prevId != null) {
+            val track = findTrackInfo(prevId)
+            playTrack(
+                targetTrackId = prevId,
+                targetTrackTitle = track?.title ?: trackTitle,
+                targetArtistName = track?.artists?.joinToString { it.name } ?: artistName,
+                targetAlbumId = track?.albums?.firstOrNull()?.id ?: albumId,
+                targetCoverUri = track?.coverUri ?: coverUri,
+                isManualSelection = false,
+                source = TrackPlaySource.PLAY,
+                crossfadeMs = 0L,
+                queueSelection = true,
+            )
+            return
+        }
         val bridge = waveBridge
         if (bridge?.isWaveMode == true && !navigator.hasUpNextTransition) {
             bridge.onWaveTrackFinished(crossfadeMs)
@@ -263,6 +295,7 @@ class PlaybackManager(
     )
 
     val isShuffleEnabled: Boolean get() = queueManager.isShuffleEnabled
+    val repeatMode: RepeatMode get() = queueManager.repeatMode
 
     var isNextLoading by mutableStateOf(false)
         private set
@@ -308,6 +341,7 @@ class PlaybackManager(
         private set
 
     init {
+        io.github.audiz.TorrentLikesStore.init()
         audioPlayer.setVolume(volume)
 
         systemMediaControls.initialize(
@@ -404,6 +438,9 @@ class PlaybackManager(
                         currentPlayingSizeBytes = getFileSize(filePath).takeIf { it > 0 }
                     }
                     onTrackSavedToDisk?.invoke()
+                },
+                onStreamReadFailed = { failedTrackId ->
+                    scope.launch { reportStreamReadFailure(failedTrackId) }
                 }
             )
         } catch (e: Throwable) {
@@ -571,11 +608,21 @@ class PlaybackManager(
         }.getOrDefault(false)
         if (!replaced) return false
         if (title.isBlank()) return false
+        io.github.audiz.fckcensor.YtmFallback.noteSourceFailure(id)
+        val selectedVideo = io.github.audiz.fckcensor.YtmFallback.getOverride(id)
+            ?.takeIf { Regex("[A-Za-z0-9_-]{11}").matches(it) }
+            ?: io.github.audiz.fckcensor.YtmCatalog.videoIdOf(id)
+        if (selectedVideo != null) {
+            io.github.audiz.fckcensor.YoutubeEngines.installed?.noteStreamFailure(selectedVideo)
+        }
 
         val manual = isForeignCatalog || runCatching {
             io.github.audiz.fckcensor.YtmFallback.hasManualUncensorOverride(id)
         }.getOrDefault(false)
-        val strictNoOriginal = manual
+        val knownCensored = runCatching {
+            io.github.audiz.fckcensor.YtmFallback.isKnownCensoredTrack(id)
+        }.getOrDefault(false)
+        val strictNoOriginal = manual || knownCensored
         val attempts = replacementRetryAttempts[id] ?: 0
         val maxAttempts = if (strictNoOriginal) maxManualSourceRetries else maxAutoReresolveRetries
 
@@ -624,6 +671,15 @@ class PlaybackManager(
         return true
     }
 
+    private fun reportStreamReadFailure(failedTrackId: String) {
+        if (failedTrackId != trackId || currentPlayingFilePath != null || (!isPlaying && !isPlayLoading)) return
+        if (failedTrackId == lastStreamWarningTrackId && lastStreamWarningAt?.elapsedNow()?.let { it < 15.seconds } == true) return
+
+        lastStreamWarningTrackId = failedTrackId
+        lastStreamWarningAt = TimeSource.Monotonic.markNow()
+        streamReadFailureEvents.trySend(failedTrackId)
+    }
+
     fun changeVolume(newVolume: Float) {
         volume = newVolume
         audioPlayer.setVolume(newVolume)
@@ -639,6 +695,15 @@ class PlaybackManager(
     fun toggleShuffle() {
         queueManager.toggleShuffle()
         upNextQueue.captureShuffleCycle(queueManager.playedInCycleTrackIds)
+        preloader.cancel()
+        preloader.clearAudio()
+        queueManager.plannedNextTrack = null
+        queueManager.plannedNextTrack = calculateNextTrackCandidate()
+        schedulePreload()
+    }
+
+    fun toggleRepeatMode() {
+        queueManager.repeatMode = queueManager.repeatMode.next()
         preloader.cancel()
         preloader.clearAudio()
         queueManager.plannedNextTrack = null
@@ -833,6 +898,9 @@ class PlaybackManager(
 
     fun sanitizeKeepSpaces(input: String): String = LocalTrackResolver.sanitizeKeepSpaces(input)
 
+    /** Трек, запущенный вне списка (например, с главной): хранит метаданные для плеера. */
+    var standaloneTrack: FullTrackInfo? = null
+
     fun findTrackInfo(targetTrackId: String): FullTrackInfo? {
         val cleanTarget = targetTrackId.removePrefix("local:")
         fun matches(it: FullTrackInfo): Boolean {
@@ -844,6 +912,7 @@ class PlaybackManager(
             ?: queueSource.getLoadedTracks().firstOrNull(::matches)
             ?: waveBridge?.waveTracks?.firstOrNull(::matches)
             ?: queueSource.getSearchTracks().firstOrNull(::matches)
+            ?: standaloneTrack?.takeIf(::matches)
     }
 
     fun playTrack(
@@ -884,6 +953,7 @@ class PlaybackManager(
             transitionLead.cancel()
         }
         isFallbackDownloading = false
+        hasAttemptedLqFallback = false
         wasInterruptedBySystem = false
         progressJob?.cancel()
         val effectiveCrossfade = if (crossfadeMs > 0L) {
@@ -1417,6 +1487,7 @@ class PlaybackManager(
     }
 
     private var isFallbackDownloading = false
+    private var hasAttemptedLqFallback = false
 
     private suspend fun handlePlaybackError(errorMsg: String) {
         println("PlaybackManager: ⚠️ Ошибка воспроизведения: $errorMsg (trackId=$trackId, currentPlayingFilePath=$currentPlayingFilePath)")
@@ -1492,13 +1563,21 @@ class PlaybackManager(
             }
         }
 
+        if (isCurrentTrackHQ && currentId != null && !currentId.startsWith("local:") && !hasAttemptedLqFallback) {
+            hasAttemptedLqFallback = true
+            isCurrentTrackHQ = false
+            println("PlaybackManager: ♻️ Ошибка воспроизведения HQ -> страховочный fallback на LQ для $currentTitle ($currentId)")
+            playTrackForceLQ(currentId, currentTitle, currentArtist, source = TrackPlaySource.PLAY)
+            return
+        }
+
         isNextLoading = false
         isPrevLoading = false
         isPlayLoading = false
         isPlaying = false
         isPaused = false
         releasePlaybackWakeLock()
-        val fullError = "Ошибка воспроизведения: $errorMsg"
+        val fullError = if (looksLikeNetworkText(errorMsg)) NETWORK_ERROR_MESSAGE else "Ошибка воспроизведения: $errorMsg"
         io.github.audiz.util.AppLogger.e("PlaybackManager", fullError)
         onError(fullError)
         val failedId = trackId
@@ -1574,9 +1653,57 @@ class PlaybackManager(
     fun playNextTrack(currentId: String? = trackId, source: TrackPlaySource = TrackPlaySource.NEXT, crossfadeMs: Long = 0L) {
         lastPrevClickTimestamp = 0L
         if (source == TrackPlaySource.NEXT) setLoadingFor(source)
-        when (val target = navigator.resolveNext(currentId ?: trackId)) {
-            is NavigationTarget.UpNext -> playUpNextTrack(target.track, source, crossfadeMs)
-            NavigationTarget.Wave -> waveBridge?.playNextWaveTrack(crossfadeMs, source)
+        playNextTarget(navigator.resolveNext(currentId ?: trackId), source, crossfadeMs)
+    }
+
+    internal fun planSwipe(previous: Boolean): PlayerSwipePlan? {
+        val current = trackId ?: return null
+        val target = if (previous) navigator.planPrevious(current) else navigator.planNext(current)
+        if (target == NavigationTarget.None) return null
+        if (previous) {
+            val track = target.preview ?: return null
+            if (PlaybackQueueManager.isSameTrack(track, current)) return null
+        }
+        return PlayerSwipePlan(current, previous, target)
+    }
+
+    internal fun commitSwipe(plan: PlayerSwipePlan): Boolean {
+        if (isNextLoading || isPrevLoading || isPlayLoading || planSwipe(plan.previous) != plan) return false
+        lastPrevClickTimestamp = 0L
+        return try {
+            if (plan.previous) {
+                setLoadingFor(TrackPlaySource.PREV)
+                playPreviousTarget(navigator.resolvePrevious(plan.currentId, plan.target), TrackPlaySource.PREV)
+            } else {
+                setLoadingFor(TrackPlaySource.NEXT)
+                playNextTarget(navigator.resolveNext(plan.currentId, plan.target), TrackPlaySource.NEXT, 0L)
+            }
+            true
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            resetLoadingFlags()
+            onError("Не удалось переключить трек")
+            io.github.audiz.util.AppLogger.e("PlaybackManager", "Ошибка переключения трека жестом", error)
+            false
+        }
+    }
+
+    internal suspend fun findSwipeCoverFile(track: FullTrackInfo): String? = withContext(DispatcherIO) {
+        try {
+            localTrackResolver.findLocalTrackFile(track.id, track.artists.joinToString { it.name }, track.title)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            io.github.audiz.util.AppLogger.e("PlaybackManager", "Ошибка поиска обложки", error)
+            null
+        }
+    }
+
+    private fun playNextTarget(target: NavigationTarget, source: TrackPlaySource, crossfadeMs: Long) {
+        when (target) {
+            is NavigationTarget.UpNext -> playUpNextTrack(target.preview, source, crossfadeMs)
+            is NavigationTarget.Wave -> waveBridge?.playNextWaveTrack(crossfadeMs, source)
             is NavigationTarget.Track -> playNavigationTrack(target, source, crossfadeMs)
             is NavigationTarget.LoadMoreAfter -> loadMoreAndPlayNext(target.currentIndex, source, crossfadeMs)
             NavigationTarget.WaveFallback -> waveBridge?.playNextWaveTrack(source = source)
@@ -1590,7 +1717,8 @@ class PlaybackManager(
         scope.launch {
             try {
                 val loaded = queueSource.loadMoreTracks()
-                val updatedTracks = queueSource.getLoadedTracks()
+                val updatedTracks =
+                    queueSource.getLoadedTracks().ifEmpty { queueSource.getSearchTracks() }
                 if (loaded && currentIndex + 1 < updatedTracks.size) {
                     playNavigationTrack(updatedTracks[currentIndex + 1], source, crossfadeMs)
                     return@launch
@@ -1601,8 +1729,11 @@ class PlaybackManager(
                 println("PlaybackManager: Ошибка догрузки следующей страницы: ${e.message}")
                 if (source == TrackPlaySource.NEXT) isNextLoading = false
             }
-            val firstTrack = queueSource.getLoadedTracks().firstOrNull()
-            if (firstTrack != null) {
+            val firstTrack =
+                queueSource.getLoadedTracks()
+                    .ifEmpty { queueSource.getSearchTracks() }
+                    .firstOrNull()
+            if (firstTrack != null && (source == TrackPlaySource.NEXT || repeatMode == RepeatMode.QUEUE)) {
                 playNavigationTrack(firstTrack, source, crossfadeMs)
             } else if (source == TrackPlaySource.NEXT) {
                 isNextLoading = false
@@ -1615,10 +1746,11 @@ class PlaybackManager(
 
     private fun playNavigationTrack(target: NavigationTarget.Track, source: TrackPlaySource, crossfadeMs: Long = 0L) {
         playTrack(
-            targetTrackId = target.track.id,
-            targetTrackTitle = target.track.title,
-            targetArtistName = target.track.artists.joinToString { it.name },
+            targetTrackId = target.preview.id,
+            targetTrackTitle = target.preview.title,
+            targetArtistName = target.preview.artists.joinToString { it.name },
             targetAlbumId = target.albumId,
+            targetCoverUri = target.preview.coverUri,
             isManualSelection = false,
             source = source,
             crossfadeMs = crossfadeMs
@@ -1649,17 +1781,21 @@ class PlaybackManager(
             lastPrevClickTimestamp = 0L
 
             if (source == TrackPlaySource.PREV) setLoadingFor(source)
-            when (val target = navigator.resolvePrevious(currentId ?: trackId)) {
-                is NavigationTarget.UpNext -> playUpNextTrack(target.track, source)
-                NavigationTarget.Wave, NavigationTarget.WaveFallback -> waveBridge?.playPrevWaveTrack()
-                is NavigationTarget.Track -> playNavigationTrack(target, source)
-                is NavigationTarget.LoadMoreAfter, NavigationTarget.None -> isPrevLoading = false
-            }
+            playPreviousTarget(navigator.resolvePrevious(currentId ?: trackId), source)
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
             io.github.audiz.util.AppLogger.e("PlaybackManager", "Ошибка playPrevTrack: ${t.message}", t)
             isPrevLoading = false
+        }
+    }
+
+    private fun playPreviousTarget(target: NavigationTarget, source: TrackPlaySource) {
+        when (target) {
+            is NavigationTarget.UpNext -> playUpNextTrack(target.preview, source)
+            is NavigationTarget.Wave, NavigationTarget.WaveFallback -> waveBridge?.playPrevWaveTrack()
+            is NavigationTarget.Track -> playNavigationTrack(target, source)
+            is NavigationTarget.LoadMoreAfter, NavigationTarget.None -> isPrevLoading = false
         }
     }
 
@@ -1671,7 +1807,13 @@ class PlaybackManager(
      * 4. Текущий список треков (loadedTracks) со случайным (Shuffle) или последовательным порядком
      * 5. Результаты поиска (searchTracks)
      */
-    fun calculateNextTrackCandidate(): FullTrackInfo? = navigator.calculateNextTrackCandidate(trackId)
+    fun calculateNextTrackCandidate(): FullTrackInfo? {
+        val target = navigator.planNext(trackId)
+        if (target !is NavigationTarget.UpNext && !isPlayingUpNextTrack) {
+            upNextQueue.captureShuffleCycle(queueManager.playedInCycleTrackIds)
+        }
+        return target.preview
+    }
 
     /** Следующий трек запустится без сети: файл на диске или аудио уже в памяти. */
     private fun isNextTrackLocal(): Boolean =
@@ -1728,3 +1870,28 @@ class PlaybackManager(
 
 internal fun withinFadeWindow(positionMs: Long, actualDurationMs: Long, fadeMs: Long): Boolean =
     fadeMs > 0 && actualDurationMs > 0 && positionMs in (actualDurationMs - fadeMs) until actualDurationMs
+
+
+internal const val NETWORK_ERROR_MESSAGE = "Нет соединения с интернетом — не удалось загрузить трек"
+
+private val networkErrorMarkers = listOf(
+    "unresolvedaddress", "unknownhost", "connectexception", "sockettimeout", "timeout", "timed out",
+    "nsurlerror", "offline", "network", "internet", "connection", "connect to", "unreachable",
+    "ioexception", "could not connect", "failed to connect", "no route",
+)
+
+internal fun looksLikeNetworkText(text: String?): Boolean {
+    val value = text?.lowercase() ?: return false
+    return networkErrorMarkers.any { it in value }
+}
+
+internal fun looksLikeNetworkError(error: Throwable): Boolean {
+    var current: Throwable? = error
+    var depth = 0
+    while (current != null && depth < 5) {
+        if (looksLikeNetworkText(current::class.simpleName) || looksLikeNetworkText(current.message)) return true
+        current = current.cause
+        depth++
+    }
+    return false
+}

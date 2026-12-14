@@ -29,6 +29,8 @@ import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import io.github.audiz.isPlatformPickerSupported
 import io.github.audiz.launchDirectoryPicker
 import androidx.compose.material3.*
@@ -37,6 +39,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -55,8 +58,13 @@ internal enum class SettingsBlock {
     Crossfade,
     DownloadQuality,
     Theme,
+    InterfaceStyle,
+    SearchEngines,
     Background,
     InterfaceMode,
+    SpectrumVisualizer,
+    TrackTitleMarquee,
+    LyricsTranslation,
     DownloadFolder,
     YandexAccount,
     WaveConnection,
@@ -64,6 +72,9 @@ internal enum class SettingsBlock {
     Storage,
     Support,
     Logs,
+    HomeBackgrounds,
+    HomeSections,
+    HomeFreshSource,
     AiFilter,
     FckCensor,
     Youtube,
@@ -78,6 +89,8 @@ internal enum class SettingsBlock {
             Crossfade -> CrossfadeSettings(state, actions)
             DownloadQuality -> DownloadQualitySettings(state, actions)
             Theme -> ThemeSettings(state, actions)
+            InterfaceStyle -> InterfaceStyleSettings(state, actions)
+            SearchEngines -> SearchEngineSettings()
             Background -> BackgroundPatternSettings(
                 selectedPattern = state.backgroundPattern,
                 image = state.customWallpaper,
@@ -87,6 +100,9 @@ internal enum class SettingsBlock {
                 onSelect = actions.onSaveBackgroundPattern,
             )
             InterfaceMode -> InterfaceModeSettings(state, actions)
+            SpectrumVisualizer -> SpectrumVisualizerSettings(state, actions)
+            TrackTitleMarquee -> TrackTitleMarqueeSettings(state, actions)
+            LyricsTranslation -> LyricsTranslationSettings(state, actions)
             DownloadFolder -> DownloadFolderSettings(state, actions)
             YandexAccount -> YandexAccountSettings(state, actions)
             WaveConnection -> WaveConnectionSettings(state, actions)
@@ -95,6 +111,9 @@ internal enum class SettingsBlock {
             Support -> SupportSettings(actions)
             Logs -> LogsSettings(state, actions)
             AiFilter -> AiFilterSettings(state, actions)
+            HomeBackgrounds -> HomeBackgroundsSettings(state, actions)
+            HomeSections -> HomeSectionsSettings(state, actions)
+            HomeFreshSource -> HomeFreshSourceSettings(state, actions)
             FckCensor -> FckCensorSettings(state, actions)
             Youtube -> {
                 YoutubeEngineSettings()
@@ -186,7 +205,7 @@ private fun EqualizerSettings(actions: SettingsActions) {
         ) {
             OutlinedButton(
                 onClick = { actions.onOpenEqualizer?.invoke(0) },
-                shape = RoundedCornerShape(8.dp),
+                shape = LocalAppStyle.current.buttonShape,
                 contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
                 modifier = Modifier.weight(1f).pointerHoverIcon(PointerIcon.Hand)
             ) {
@@ -200,7 +219,7 @@ private fun EqualizerSettings(actions: SettingsActions) {
             }
             OutlinedButton(
                 onClick = { actions.onOpenEqualizer?.invoke(1) },
-                shape = RoundedCornerShape(8.dp),
+                shape = LocalAppStyle.current.buttonShape,
                 contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
                 modifier = Modifier.weight(1f).pointerHoverIcon(PointerIcon.Hand)
             ) {
@@ -260,27 +279,63 @@ private fun CrossfadeSettings(state: SettingsState, actions: SettingsActions) {
 @Composable
 private fun DownloadQualitySettings(state: SettingsState, actions: SettingsActions) {
     Text(
-        text = "Качество скачивания",
+        text = "Качество звука",
         style = MaterialTheme.typography.labelLarge
     )
-    Spacer(modifier = Modifier.height(4.dp))
+    Spacer(modifier = Modifier.height(6.dp))
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        QualityOptionRow(
+            selected = state.selectedQuality == "1",
+            title = "Оптимальное (рекомендуется)",
+            description = "Хороший звук, быстрый старт и заметно меньше трафика и места",
+            onClick = { actions.onSaveQuality("1") },
+        )
+        QualityOptionRow(
+            selected = state.selectedQuality == "2",
+            title = "Максимальное",
+            description = "Выше битрейт, но больше расход трафика и вес файлов; на большинстве наушников разница почти не слышна",
+            onClick = { actions.onSaveQuality("2") },
+        )
+    }
+}
+
+@Composable
+private fun QualityOptionRow(
+    selected: Boolean,
+    title: String,
+    description: String,
+    onClick: () -> Unit,
+) {
     Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(16.dp)
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .pointerHoverIcon(PointerIcon.Hand)
+            .padding(vertical = 4.dp, horizontal = 2.dp),
+        verticalAlignment = Alignment.Top,
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            RadioButton(
-                selected = state.selectedQuality == "1",
-                onClick = { actions.onSaveQuality("1") }
+        RadioButton(
+            selected = selected,
+            onClick = onClick,
+            modifier = Modifier.pointerHoverIcon(PointerIcon.Hand),
+        )
+        Column(
+            modifier = Modifier.weight(1f).padding(start = 4.dp, top = 10.dp, end = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
-            Text("Low", style = MaterialTheme.typography.bodyMedium)
-        }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            RadioButton(
-                selected = state.selectedQuality == "2",
-                onClick = { actions.onSaveQuality("2") }
+            Text(
+                text = description,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Text("High", style = MaterialTheme.typography.bodyMedium)
         }
     }
 }
@@ -292,25 +347,42 @@ private fun ThemeSettings(state: SettingsState, actions: SettingsActions) {
         style = MaterialTheme.typography.labelLarge
     )
     Spacer(modifier = Modifier.height(4.dp))
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(16.dp)
+    val themeOptions = listOf(
+        "Light" to "Светлая",
+        "Dark" to "Тёмная",
+        "System" to "Как в системе",
+    )
+    val activeKey = if (state.appTheme == "Light" || state.appTheme == "Dark") state.appTheme else "System"
+    FlowRow(
+        modifier = Modifier.fillMaxWidth().selectableGroup(),
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            RadioButton(
-                selected = state.appTheme == "Light",
-                onClick = { actions.onSaveTheme("Light") }
-            )
-            Text("Светлая", style = MaterialTheme.typography.bodyMedium)
-        }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            RadioButton(
-                selected = state.appTheme == "Dark",
-                onClick = { actions.onSaveTheme("Dark") }
-            )
-            Text("Тёмная", style = MaterialTheme.typography.bodyMedium)
+        themeOptions.forEach { (key, title) ->
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .selectable(
+                        selected = activeKey == key,
+                        onClick = { actions.onSaveTheme(key) },
+                        role = Role.RadioButton,
+                    )
+                    .pointerHoverIcon(PointerIcon.Hand)
+                    .heightIn(min = 48.dp)
+            ) {
+                RadioButton(
+                    selected = activeKey == key,
+                    onClick = null,
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(title, style = MaterialTheme.typography.bodyMedium, maxLines = 1)
+            }
         }
     }
+    Text(
+        text = "В режиме «Как в системе» приложение автоматически следует светлой или тёмной теме ОС",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
 
     Spacer(modifier = Modifier.height(12.dp))
 
@@ -333,6 +405,7 @@ private fun ThemeSettings(state: SettingsState, actions: SettingsActions) {
                 Row(modifier = Modifier.fillMaxWidth()) {
                     rowItems.forEach { accent ->
                         val isSelected = accent == selectedAccent
+                        val preview = accent.previewColorWith(tone = state.accentTone, shade = state.accentShade)
                         Column(
                             modifier = Modifier
                                 .weight(1f)
@@ -348,18 +421,18 @@ private fun ThemeSettings(state: SettingsState, actions: SettingsActions) {
                                     .size(42.dp)
                                     .border(
                                         width = 2.dp,
-                                        color = if (isSelected) accent.previewColor else Color.Transparent,
+                                        color = if (isSelected) preview else Color.Transparent,
                                         shape = CircleShape
                                     )
                                     .padding(4.dp)
-                                    .background(accent.previewColor, CircleShape),
+                                    .background(preview, CircleShape),
                                 contentAlignment = Alignment.Center
                             ) {
                                 if (isSelected) {
                                     Icon(
                                         imageVector = Icons.Filled.Check,
                                         contentDescription = null,
-                                        tint = Color.Black.copy(alpha = 0.75f),
+                                        tint = if (preview.luminance() > 0.35f) Color.Black.copy(alpha = 0.75f) else Color.White,
                                         modifier = Modifier.size(18.dp)
                                     )
                                 }
@@ -379,6 +452,16 @@ private fun ThemeSettings(state: SettingsState, actions: SettingsActions) {
             }
         }
     }
+    Spacer(modifier = Modifier.height(6.dp))
+    val isDarkScheme = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    AccentAppearanceTuningBars(
+        accent = selectedAccent,
+        isDarkScheme = isDarkScheme,
+        tone = state.accentTone,
+        shade = state.accentShade,
+        onToneChange = actions.onChangeAccentTone,
+        onShadeChange = actions.onChangeAccentShade,
+    )
 }
 
 @Composable
@@ -419,7 +502,7 @@ internal fun BackgroundPatternSettings(
         }
         val gap = 8.dp
         val colors = MaterialTheme.colorScheme
-        val shape = RoundedCornerShape(10.dp)
+        val shape = LocalAppStyle.current.cardShape
 
         FlowRow(
             modifier = Modifier.fillMaxWidth().selectableGroup(),
@@ -475,6 +558,47 @@ internal fun BackgroundPatternSettings(
 }
 
 @Composable
+private fun InterfaceStyleSettings(state: SettingsState, actions: SettingsActions) {
+    InterfaceStylePicker(
+        selectedKey = state.interfaceStyle,
+        onSelect = actions.onSaveInterfaceStyle,
+    )
+}
+
+@Composable
+private fun SearchEngineSettings() {
+    val config = SearchUiSettings.config
+    Text("Источники поиска", style = MaterialTheme.typography.labelLarge)
+    Text(
+        "Настройте вид списка, порядок и видимость. Хотя бы один источник всегда остаётся доступным.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Нижняя шторка", style = MaterialTheme.typography.bodyLarge)
+            Text("Иначе источники открываются компактным меню", style = MaterialTheme.typography.bodySmall)
+        }
+        Switch(checked = config.sourcesInSheet, onCheckedChange = SearchUiSettings::setSourcesInSheet)
+    }
+    config.sourceOrder.forEachIndexed { index, source ->
+        Row(Modifier.fillMaxWidth().heightIn(min = 52.dp), verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(
+                checked = source !in config.hiddenSources,
+                onCheckedChange = { SearchUiSettings.setVisible(source, it) },
+            )
+            Text(source.label, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+            IconButton(onClick = { SearchUiSettings.move(source, -1) }, enabled = index > 0) {
+                Icon(Icons.Default.KeyboardArrowUp, "Выше")
+            }
+            IconButton(onClick = { SearchUiSettings.move(source, 1) }, enabled = index < config.sourceOrder.lastIndex) {
+                Icon(Icons.Default.KeyboardArrowDown, "Ниже")
+            }
+        }
+    }
+}
+
+@Composable
 private fun InterfaceModeSettings(state: SettingsState, actions: SettingsActions) {
     Text(
         text = "Вид интерфейса",
@@ -498,6 +622,107 @@ private fun InterfaceModeSettings(state: SettingsState, actions: SettingsActions
             ) {
                 RadioButton(selected = state.uiMode == mode, onClick = null)
                 Text(label, style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SpectrumVisualizerSettings(state: SettingsState, actions: SettingsActions) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(
+                text = "Спектроанализатор",
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = "Анимация спектра на обложке трека и индикатор воспроизведения",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Switch(
+            checked = state.isSpectrumVisualizerEnabled,
+            onCheckedChange = actions.onToggleSpectrumVisualizer,
+            modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)
+        )
+    }
+}
+
+@Composable
+private fun LyricsTranslationSettings(state: SettingsState, actions: SettingsActions) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(
+                text = "Перевод текстов песен",
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = "Кнопка построчного перевода и отображение перевода из двуязычных .lrc",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Switch(
+            checked = state.isLyricsTranslationEnabled,
+            onCheckedChange = actions.onToggleLyricsTranslation,
+            modifier = Modifier.pointerHoverIcon(PointerIcon.Hand)
+        )
+    }
+}
+
+@Composable
+private fun TrackTitleMarqueeSettings(state: SettingsState, actions: SettingsActions) {
+    Text(
+        text = "Прокрутка названия трека",
+        style = MaterialTheme.typography.labelLarge,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
+    Spacer(modifier = Modifier.height(2.dp))
+    Text(
+        text = "Поведение длинного названия в плеере, если оно не помещается по ширине",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    Spacer(modifier = Modifier.height(4.dp))
+    FlowRow(
+        modifier = Modifier.fillMaxWidth().selectableGroup(),
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        TrackTitleMarqueeMode.entries.forEach { mode ->
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .selectable(
+                        selected = state.trackTitleMarqueeMode == mode,
+                        onClick = { actions.onSaveTrackTitleMarqueeMode(mode) },
+                        role = Role.RadioButton,
+                    )
+                    .pointerHoverIcon(PointerIcon.Hand)
+                    .heightIn(min = 48.dp)
+                    .padding(horizontal = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                RadioButton(selected = state.trackTitleMarqueeMode == mode, onClick = null)
+                Text(
+                    text = mode.title,
+                    style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }
@@ -677,7 +902,7 @@ private fun YandexAccountSettings(state: SettingsState, actions: SettingsActions
         }
 
         Card(
-            shape = RoundedCornerShape(8.dp),
+            shape = LocalAppStyle.current.buttonShape,
             colors = CardDefaults.cardColors(
                 containerColor = badgeColor.copy(alpha = 0.12f)
             ),
@@ -769,7 +994,7 @@ private fun WaveConnectionSettings(state: SettingsState, actions: SettingsAction
     if (!state.ynisonError.isNullOrBlank()) {
         Spacer(modifier = Modifier.height(8.dp))
         Card(
-            shape = RoundedCornerShape(8.dp),
+            shape = LocalAppStyle.current.buttonShape,
             colors = CardDefaults.cardColors(
                 containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f)
             ),
@@ -1018,7 +1243,7 @@ private fun LogsSettings(state: SettingsState, actions: SettingsActions) {
         FilledTonalButton(
             onClick = { actions.onOpenLogs?.invoke() },
             modifier = Modifier.fillMaxWidth().pointerHoverIcon(PointerIcon.Hand),
-            shape = RoundedCornerShape(8.dp),
+            shape = LocalAppStyle.current.buttonShape,
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
         ) {
             Icon(

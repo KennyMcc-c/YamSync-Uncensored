@@ -23,6 +23,7 @@ import io.ktor.http.encodeURLQueryComponent
 import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -965,13 +966,27 @@ object YtmCatalog {
         // поэтому остальные клиенты вообще не запускались.
         for (batch in PLAYER_CLIENTS.chunked(3)) {
             val attempts = coroutineScope {
-                batch.map { ctx ->
+                val results = Channel<PlayerAttempt>(capacity = batch.size)
+                val jobs = batch.map { ctx ->
                     async {
-                        withTimeoutOrNull(PLAYER_ATTEMPT_TIMEOUT_MS) {
+                        val attempt = withTimeoutOrNull(PLAYER_ATTEMPT_TIMEOUT_MS) {
                             requestPlayerStream(videoId, ctx, metadata)
                         } ?: PlayerAttempt(ctx.name, null, "${ctx.name}: таймаут попытки")
+                        results.send(attempt)
                     }
-                }.map { it.await() }
+                }
+                val completed = ArrayList<PlayerAttempt>(batch.size)
+                for (index in jobs.indices) {
+                    val attempt = results.receive()
+                    if (attempt.stream != null) {
+                        // Не ждём самый медленный клиент группы после первого
+                        // Range-подтверждённого аудиопотока.
+                        jobs.forEach { it.cancel() }
+                        return@coroutineScope listOf(attempt)
+                    }
+                    completed += attempt
+                }
+                completed
             }
             for (attempt in attempts) {
                 val verified = attempt.stream ?: continue

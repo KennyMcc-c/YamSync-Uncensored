@@ -1,5 +1,7 @@
 package io.github.audiz.wave
 
+import io.github.audiz.player.NETWORK_ERROR_MESSAGE
+import io.github.audiz.player.looksLikeNetworkError
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -373,9 +375,15 @@ class WaveManager(
 
     override fun getNextWaveTrackCandidate(): FullTrackInfo? {
         val currentId = currentWaveTrack?.id
-        val futureCandidate = waveFutureTracks.firstOrNull { it.id != currentId }
-        return futureCandidate ?: recommendedIndex(waveCurrentIndex + 1, currentId)?.let(waveTracks::get)
+        return getForwardWaveTrackCandidate() ?: recommendedIndex(waveCurrentIndex + 1, currentId)?.let(waveTracks::get)
     }
+
+    override fun getForwardWaveTrackCandidate(): FullTrackInfo? =
+        waveFutureTracks.firstOrNull { it.id != currentWaveTrack?.id }
+
+    override fun getPreviousWaveTrackCandidate(): FullTrackInfo? = wavePastTracks.lastOrNull()
+
+    override fun getWavePlaybackHistory(): List<FullTrackInfo> = wavePastTracks.toList()
 
     // 🌊 История навигации Моей Волны (до 5 треков назад / вперед):
     // Защита от повторов применяется к рекомендациям, история сохраняет порядок переходов.
@@ -526,7 +534,7 @@ class WaveManager(
             } catch (e: Throwable) {
                 if (e is CancellationException) throw e
                 AppLogger.e("WaveManager", "Ошибка инициализации Волны: ${e.message}", e)
-                onError?.invoke("Ошибка инициализации Волны: ${e.message}")
+                onError?.invoke(if (looksLikeNetworkError(e)) NETWORK_ERROR_MESSAGE else "Ошибка инициализации Волны: ${e.message}")
                 if (autoPlay) {
                     playbackManager?.resetLoadingFlags()
                 }
@@ -1091,7 +1099,7 @@ class WaveManager(
                 throw e
             } catch (e: Throwable) {
                 AppLogger.e("WaveManager", "Ошибка при skip в Волне: ${e.message}", e)
-                onError?.invoke("Ошибка при skip в Волне: ${e.message}")
+                onError?.invoke(if (looksLikeNetworkError(e)) NETWORK_ERROR_MESSAGE else "Ошибка при skip в Волне: ${e.message}")
                 playbackManager?.resetLoadingFlags()
             } finally {
                 isWaveLoading = false
@@ -1318,7 +1326,7 @@ class WaveManager(
                 throw e
             } catch (e: Throwable) {
                 AppLogger.e("WaveManager", "Ошибка при загрузке следующей пачки Волны: ${e.message}", e)
-                onError?.invoke("Ошибка при загрузке следующей пачки Волны: ${e.message}")
+                onError?.invoke(if (looksLikeNetworkError(e)) NETWORK_ERROR_MESSAGE else "Ошибка при загрузке следующей пачки Волны: ${e.message}")
                 playbackManager?.resetLoadingFlags()
             } finally {
                 isWaveLoading = false

@@ -34,6 +34,8 @@ sealed interface AppDialog {
 
     data class PlayerTrackRemoval(val track: FullTrackInfo) : AppDialog
 
+    data class DeleteLocalPlaylist(val playlist: io.github.audiz.models.LocalPlaylist) : AppDialog
+
     data class DeleteTrack(
         val trackId: String,
         val title: String,
@@ -42,6 +44,12 @@ sealed interface AppDialog {
 
     /** Конструктор тем и фильтров «Моей волны». */
     data object WaveThemes : AppDialog
+
+    /** Текст текущего трека (синхронизированный LRC или обычный). */
+    data object Lyrics : AppDialog
+
+    /** Информация о текущем треке (метаданные + справка из Википедии / Яндекс API). */
+    data object TrackInfo : AppDialog
 }
 
 @Stable

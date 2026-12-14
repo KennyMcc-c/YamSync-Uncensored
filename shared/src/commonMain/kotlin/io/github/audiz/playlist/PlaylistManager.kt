@@ -77,7 +77,9 @@ class PlaylistManager(
     }
 
     private fun launchSafe(block: suspend CoroutineScope.() -> Unit): Job {
-        return scope.launch(Dispatchers.Main + coroutineExceptionHandler) {
+        // The caller owns the main-thread scope on UI targets. Keeping its dispatcher also
+        // makes non-UI callers deterministic instead of requiring an Android/Swing Main loop.
+        return scope.launch(coroutineExceptionHandler) {
             try {
                 block()
             } catch (t: Throwable) {
@@ -90,12 +92,14 @@ class PlaylistManager(
     var activeDownloadProgress by mutableStateOf<PlaylistDownloadProgress?>(null)
         private set
 
-    private var activeDownloadJob: Job? = null
-
     var lastDownloadReport by mutableStateOf<PlaylistDownloadReport?>(null)
         private set
 
-    fun dismissDownloadReport() { lastDownloadReport = null }
+    fun dismissDownloadReport() {
+        lastDownloadReport = null
+    }
+
+    private var activeDownloadJob: Job? = null
 
     fun cancelPlaylistDownload() {
         activeDownloadJob?.cancel()
@@ -332,8 +336,9 @@ class PlaylistManager(
         }
     }
 
-    fun createLocalPlaylist(title: String, description: String = ""): LocalPlaylist {
+    fun createLocalPlaylist(title: String, description: String = "", sourceKey: String? = null): LocalPlaylist {
         val cleanTitle = title.trim().ifBlank { "Мой плейлист" }
+        val cleanSourceKey = sourceKey?.trim()?.takeIf { it.isNotBlank() }
         val now = currentTimeMillis()
         val newPlaylist = LocalPlaylist(
             id = generatePlayUuid(),
@@ -341,7 +346,8 @@ class PlaylistManager(
             description = description.trim(),
             createdAt = now,
             updatedAt = now,
-            trackPaths = emptyList()
+            trackPaths = emptyList(),
+            sourceKey = cleanSourceKey
         )
         localPlaylists.add(0, newPlaylist)
         val storagePath = getMusicStoragePath()
@@ -351,6 +357,31 @@ class PlaylistManager(
         }
         onStatusMessage("✅ Создан плейлист '$cleanTitle'")
         return newPlaylist
+    }
+
+    internal fun findOrCreateSyncedLocalPlaylist(
+        title: String,
+        description: String = "",
+        sourceKey: String? = null
+    ): LocalPlaylist {
+        val cleanTitle = title.removeSuffix(" [Офлайн-кеш]").trim().ifBlank { "Мой плейлист" }
+        val cleanKey = sourceKey?.trim()?.takeIf { it.isNotBlank() }
+
+        val byKey = cleanKey?.let { key -> localPlaylists.firstOrNull { it.sourceKey == key } }
+        if (byKey != null) return byKey
+
+        val byTitleIdx = localPlaylists.indexOfFirst { it.title.equals(cleanTitle, ignoreCase = true) }
+        if (byTitleIdx >= 0) {
+            val existing = localPlaylists[byTitleIdx]
+            if (cleanKey != null && existing.sourceKey == null) {
+                val linked = existing.copy(sourceKey = cleanKey, updatedAt = currentTimeMillis())
+                localPlaylists[byTitleIdx] = linked
+                return linked
+            }
+            return existing
+        }
+
+        return createLocalPlaylist(cleanTitle, description, sourceKey = cleanKey)
     }
 
     fun renameLocalPlaylist(playlistId: String, newTitle: String) {
@@ -375,8 +406,31 @@ class PlaylistManager(
      * исключая пользовательскую медиатеку и файлы, используемые в других локальных плейлистах.
      */
     fun deleteLocalPlaylist(playlistId: String, deleteDownloadedTracks: Boolean = true) {
-        val targetPlaylist = localPlaylists.firstOrNull { it.id == playlistId } ?: return
-        localPlaylists.removeAll { it.id == playlistId }
+        applyLocalPlaylistRemoval(
+            playlistId = playlistId,
+            deletePlaylist = true,
+            deleteDownloadedTracks = deleteDownloadedTracks
+        )
+    }
+
+    fun applyLocalPlaylistRemoval(
+        playlistId: String,
+        deletePlaylist: Boolean,
+        deleteDownloadedTracks: Boolean
+    ) {
+        if (!deletePlaylist && !deleteDownloadedTracks) return
+        val targetIndex = localPlaylists.indexOfFirst { it.id == playlistId }
+        if (targetIndex < 0) return
+        val targetPlaylist = localPlaylists[targetIndex]
+
+        if (deletePlaylist) {
+            localPlaylists.removeAll { it.id == playlistId }
+        } else {
+            localPlaylists[targetIndex] = targetPlaylist.copy(
+                trackPaths = emptyList(),
+                updatedAt = currentTimeMillis()
+            )
+        }
         val storagePath = getMusicStoragePath()
         scope.launch(DispatcherIO) {
             saveLocalPlaylists(storagePath, localPlaylists.toList())
@@ -389,6 +443,7 @@ class PlaylistManager(
 
                     // 🛡️ Защита: собираем пути треков остальных локальных плейлистов
                     val otherPlaylistsTracks = localPlaylists
+                        .filter { it.id != playlistId }
                         .flatMap { it.trackPaths }
                         .mapNotNull { path ->
                             val clean = path.trim()
@@ -455,7 +510,13 @@ class PlaylistManager(
                         LocalTrackResolver.invalidateAllCaches()
                         downloadManager.incrementDownloadVersion()
                         withContext(Dispatchers.Main) {
-                            onStatusMessage("🗑️ Плейлист и $deletedFilesCount скачанных треков удалены")
+                            onStatusMessage(
+                                if (deletePlaylist) {
+                                    "🗑️ Плейлист и $deletedFilesCount скачанных треков удалены"
+                                } else {
+                                    "🗑️ Удалено $deletedFilesCount скачанных треков плейлиста"
+                                }
+                            )
                         }
                         return@launch
                     }
@@ -463,7 +524,9 @@ class PlaylistManager(
             }
 
             withContext(Dispatchers.Main) {
-                onStatusMessage("🗑️ Плейлист удален")
+                onStatusMessage(
+                    if (deletePlaylist) "🗑️ Плейлист удален" else "🗑️ Треки плейлиста очищены"
+                )
             }
         }
     }
@@ -874,12 +937,178 @@ class PlaylistManager(
 
     private suspend fun savePlaylistTrack(
         track: FullTrackInfo, batch: BatchTrackDownloadInfo? = null, notify: Boolean = true,
+        allowLegacyVersionFallback: Boolean = true,
     ) = downloadManager.ensureTrackFile(
         track.id, track.title, track.artists.joinToString { it.name }, batch,
         albumTitle = track.albums.firstOrNull()?.title, year = track.albums.firstOrNull()?.year?.toString(),
         coverUri = track.coverUri, version = track.version, expectedDurationMs = track.durationMs,
-        notifyDownloadChanged = notify,
+        notifyDownloadChanged = notify, allowLegacyVersionFallback = allowLegacyVersionFallback,
     )
+
+    /** Скачивает текущий список в связанный локальный плейлист, не дублируя уже сохранённые файлы. */
+    fun downloadTrackListToLocal(
+        title: String,
+        trackIds: List<String>,
+        knownTracks: List<FullTrackInfo> = emptyList(),
+        description: String = "",
+        sourceKey: String? = null,
+        fetchTrackIds: (suspend () -> List<String>)? = null,
+    ) {
+        if (activeDownloadJob?.isActive == true) {
+            onStatusMessage("Уже загружается плейлист «${activeDownloadProgress?.playlistTitle}»")
+            return
+        }
+        val cleanTitle = title.removeSuffix(" [Офлайн-кеш]").trim().ifBlank { "Мой плейлист" }
+        val resolvedSourceKey = sourceKey?.trim()?.takeIf { it.isNotBlank() } ?: cleanTitle
+        val root = getMusicStoragePath()
+        val progress = PlaylistDownloads()
+        val supersededLegacyPaths = linkedSetOf<String>()
+        var targetPlaylistId: String? = null
+        lastDownloadReport = null
+        activeDownloadProgress = PlaylistDownloadProgress(
+            playlistId = resolvedSourceKey,
+            playlistTitle = cleanTitle,
+            currentTrackTitle = "Получение списка треков…",
+            isIndeterminate = true,
+        )
+        activeDownloadJob = scope.launch(coroutineExceptionHandler) {
+            try {
+                val localPlaylist = findOrCreateSyncedLocalPlaylist(cleanTitle, description, resolvedSourceKey)
+                targetPlaylistId = localPlaylist.id
+                val rawIds = when {
+                    fetchTrackIds != null -> withContext(DispatcherIO) { fetchTrackIds() }
+                    trackIds.isNotEmpty() -> trackIds
+                    else -> knownTracks.map { it.id }
+                }
+                val ids = rawIds.map { it.trim() }.filter { it.isNotBlank() }
+                    .distinctBy { it.removePrefix("local:").substringBefore(':') }
+                if (ids.isEmpty()) {
+                    onStatusMessage("В плейлисте нет треков")
+                    return@launch
+                }
+                val known = buildMap<String, FullTrackInfo> {
+                    knownTracks.forEach { track ->
+                        put(track.id.removePrefix("local:").substringBefore(':'), track)
+                        track.realId?.let { put(it.removePrefix("local:").substringBefore(':'), track) }
+                    }
+                }
+                fun plainNameKey(track: FullTrackInfo) =
+                    track.artists.joinToString { it.name }.trim().lowercase() + "::" + track.title.trim().lowercase()
+                val unversionedNameKeys = knownTracks.filter { it.version.isNullOrBlank() }
+                    .mapTo(mutableSetOf(), ::plainNameKey)
+                activeDownloadProgress = activeDownloadProgress?.copy(totalCount = ids.size, isIndeterminate = false)
+                for (chunk in ids.chunked(10)) {
+                    ensureActive()
+                    check(getMusicStoragePath() == root) { "Папка загрузки изменилась" }
+                    val unresolvedLocal = chunk.filter { id ->
+                        isLocalTrackId(id) && known[id.removePrefix("local:").substringBefore(':')] == null
+                    }
+                    val failedDetailIds = unresolvedLocal.mapTo(hashSetOf()) {
+                        it.removePrefix("local:").substringBefore(':')
+                    }
+                    unresolvedLocal.forEach {
+                        progress.record(it, "Трек $it", TrackDownloadFailure("Файл отсутствует на диске"))
+                    }
+                    val missing = chunk.filter { id ->
+                        !isLocalTrackId(id) && known[id.removePrefix("local:").substringBefore(':')] == null
+                    }
+                    val fetched = if (missing.isEmpty()) emptyMap() else try {
+                        withContext(DispatcherIO) { repository.getTracksDetails(missing).result }
+                            .associateBy { it.id.substringBefore(':') }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        val failure = downloadFailure(e)
+                        val failedChunk = chunk.filter {
+                            known[it.removePrefix("local:").substringBefore(':')] == null
+                        }
+                        failedChunk.mapTo(failedDetailIds) {
+                            it.removePrefix("local:").substringBefore(':')
+                        }
+                        failedChunk.forEach { progress.record(it, "Трек $it", failure) }
+                        emptyMap()
+                    }
+                    fetched.values.filter { it.version.isNullOrBlank() }
+                        .forEach { unversionedNameKeys.add(plainNameKey(it)) }
+                    val links = try {
+                        downloadManager.getBatchTrackDownloadInfo(chunk.filterNot(::isLocalTrackId))
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        emptyMap()
+                    }
+                    for (id in chunk) {
+                        ensureActive()
+                        val base = id.removePrefix("local:").substringBefore(':')
+                        val track = known[base] ?: fetched[base]
+                        if (track == null) {
+                            if (base !in failedDetailIds) {
+                                progress.record(id, "Трек $id", TrackDownloadFailure("Нет данных о треке"))
+                            }
+                        } else {
+                            val artist = track.artists.joinToString { it.name }
+                            val label = artist + " — " + track.title
+                            activeDownloadProgress = activeDownloadProgress?.copy(currentTrackTitle = label)
+                            val allowLegacy = plainNameKey(track) !in unversionedNameKeys
+                            val result = savePlaylistTrack(
+                                track, links[base] ?: links[id] ?: links[track.id], false, allowLegacy,
+                            )
+                            if (result is SavedTrack && allowLegacy && !track.version.isNullOrBlank()) {
+                                val legacy = withContext(DispatcherIO) {
+                                    downloadManager.getDownloadedTrackPath(artistName = artist, trackTitle = track.title)
+                                }
+                                if (legacy != null && legacy != result.path) supersededLegacyPaths.add(legacy)
+                            }
+                            progress.record(id, label, result)
+                        }
+                        activeDownloadProgress = activeDownloadProgress?.copy(
+                            downloadedCount = progress.saved,
+                            skippedCount = progress.failed,
+                        )
+                    }
+                }
+                val report = progress.report(cleanTitle)
+                if (report.failedTracks.isNotEmpty()) lastDownloadReport = report
+                onStatusMessage(report.summary)
+            } catch (e: CancellationException) {
+                onStatusMessage("Загрузка отменена. Сохранено треков — ${progress.saved}")
+                throw e
+            } catch (e: Exception) {
+                onError(downloadFailure(e).message)
+            } finally {
+                try {
+                    if (progress.paths.isNotEmpty()) {
+                        downloadManager.incrementDownloadVersion()
+                        val playlistId = targetPlaylistId
+                        if (playlistId != null && root == getMusicStoragePath()) {
+                            withContext(NonCancellable) {
+                                val index = localPlaylists.indexOfFirst { it.id == playlistId }
+                                if (index >= 0) {
+                                    val current = localPlaylists[index]
+                                    val resolved = progress.paths.toList()
+                                    val resolvedSet = resolved.toSet()
+                                    val manualExtras = current.trackPaths.filter {
+                                        it !in resolvedSet && it !in supersededLegacyPaths
+                                    }
+                                    localPlaylists[index] = current.copy(
+                                        trackPaths = (resolved + manualExtras).distinct(),
+                                        updatedAt = currentTimeMillis(),
+                                    )
+                                    withContext(DispatcherIO) {
+                                        saveLocalPlaylists(root, localPlaylists.toList())
+                                    }
+                                    notifyLocalPlaylistsChanged()
+                                }
+                            }
+                        }
+                    }
+                } finally {
+                    activeDownloadProgress = null
+                    activeDownloadJob = null
+                }
+            }
+        }
+    }
 
     fun downloadYandexPlaylistToLocal(playlist: PlaylistInfo) {
         if (activeDownloadJob != null) {
@@ -893,7 +1122,7 @@ class PlaylistManager(
         )
         val root = getMusicStoragePath()
         val progress = PlaylistDownloads()
-        val job = scope.launch(Dispatchers.Main + coroutineExceptionHandler, start = CoroutineStart.LAZY) {
+        val job = scope.launch(coroutineExceptionHandler, start = CoroutineStart.LAZY) {
             try {
                 val uuid = playlist.playlistUuid
                 val raw = if (!uuid.isNullOrBlank()) repository.getPlaylistTrackIdsByUuid(uuid)

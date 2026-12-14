@@ -63,6 +63,11 @@ internal class DownloadedIndex {
 
 class LocalTrackResolver(val getMusicStoragePath: () -> String) {
     companion object {
+        private val TRACK_ID_SUFFIX_REGEX = Regex("""\[(\d+)]\s*$""")
+
+        fun extractTrackIdSuffix(name: String): String? =
+            TRACK_ID_SUFFIX_REGEX.find(name)?.groupValues?.get(1)
+
         fun sanitizeKeepSpaces(input: String): String = io.github.audiz.sanitizeKeepSpaces(input)
 
         // Adapted from YamSync 1.1.8. File tags and library queries use the same title.
@@ -126,6 +131,14 @@ class LocalTrackResolver(val getMusicStoragePath: () -> String) {
 
     fun isTrackDownloaded(artist: String, title: String, trackId: String? = null, version: String? = null): Boolean =
         lookup(trackId?.let { downloadKey(it) }, artist, formatTrackTitle(title, version), "1") != null
+
+    fun getDownloadedTrackPathById(trackId: String): String? =
+        lookup(
+            downloadKey(trackId),
+            artist = "",
+            title = "",
+            quality = "1",
+        )?.takeIf(::localFileExists)
 
     fun getDownloadedTrackPath(
         artist: String, title: String, version: String? = null, trackId: String? = null, quality: String = "1",

@@ -26,6 +26,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.audiz.ui.LocalAppStyle
+import io.github.audiz.ui.appCardColor
 import io.github.audiz.ui.rememberCoverBitmap
 
 @Composable
@@ -41,7 +43,7 @@ internal fun PlaylistArtwork(
     Box(
         modifier = modifier
             .size(size)
-            .clip(RoundedCornerShape(10.dp))
+            .clip(LocalAppStyle.current.coverShape)
             .background(
                 Brush.linearGradient(
                     colors = listOf(
@@ -313,13 +315,14 @@ internal fun PlaylistCardSurface(
     stripeColor: Color = MaterialTheme.colorScheme.primary,
     content: @Composable () -> Unit
 ) {
+    val tokens = LocalAppStyle.current
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.40f),
+        shape = tokens.cardShape,
+        color = appCardColor(),
         border = BorderStroke(
-            width = 1.dp,
-            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.28f)
+            width = maxOf(1.dp, tokens.cardBorderWidth),
+            color = MaterialTheme.colorScheme.primary.copy(alpha = maxOf(0.16f, tokens.cardBorderAlpha))
         )
     ) {
         Box(modifier = Modifier.fillMaxWidth()) {
@@ -327,7 +330,7 @@ internal fun PlaylistCardSurface(
                 Box(
                     modifier = Modifier
                         .matchParentSize()
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(tokens.cardShape)
                 ) {
                     Box(
                         modifier = Modifier

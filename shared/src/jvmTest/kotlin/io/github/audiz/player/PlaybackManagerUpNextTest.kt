@@ -24,11 +24,16 @@ class PlaybackManagerUpNextTest {
     private val c = FullTrackInfo(id = "c", title = "C")
     private val x = FullTrackInfo(id = "local:/queued.wav", title = "Queued", durationMs = 123456, coverUri = "cover")
 
-    private fun fixture(tracks: List<FullTrackInfo> = listOf(a, b, c), block: (PlaybackManager) -> Unit) {
+    private fun fixture(
+        tracks: List<FullTrackInfo> = listOf(a, b, c),
+        searchTracks: List<FullTrackInfo> = emptyList(),
+        block: (PlaybackManager) -> Unit,
+    ) {
         val previousShuffle = loadAppConfig(AppConfigKeys.PLAYER_SHUFFLE)
         val scope = CoroutineScope(SupervisorJob() + DeferredDispatcher())
         val manager = PlaybackManager(scope, MusicRepository(), getMusicStoragePath = { "" },
-            getSelectedQuality = { "1" }, isRecordToDisk = { false }, getLoadedTracks = { tracks })
+            getSelectedQuality = { "1" }, isRecordToDisk = { false }, getLoadedTracks = { tracks },
+            getSearchTracks = { searchTracks })
         try {
             manager.queueManager.isShuffleEnabled = false
             manager.setInitialTrack(a)
@@ -155,6 +160,93 @@ class PlaybackManagerUpNextTest {
         // Догрузка страницы запланирована на диспетчере, а исходный курсор сохранён.
         assertFalse(manager.upNextQueue.state.suspended)
         assertEquals(a.id, manager.upNextQueue.state.anchorId)
+    }
+
+    @Test
+    fun swipeRejectsTheOldPlanWhenAnotherTrackIsPutNext() = fixture { manager ->
+        val original = assertNotNull(manager.planSwipe(previous = false))
+        assertEquals(b, original.track)
+        manager.addToUpNext(x, first = true)
+
+        assertFalse(manager.commitSwipe(original))
+        assertEquals(x, manager.upNextQueue.state.pending.single().track)
+        val replacement = assertNotNull(manager.planSwipe(previous = false))
+        assertEquals(x, replacement.track)
+        assertTrue(manager.commitSwipe(replacement))
+        assertEquals(x, manager.upNextQueue.state.current?.track)
+    }
+
+    @Test
+    fun regularQueueInsertionKeepsAlreadyPlayedTracksInForwardOrder() = fixture { manager ->
+        manager.queueManager.recordForward(c.id)
+        manager.queueManager.recordForward(b.id)
+        manager.addToUpNext(x)
+
+        for (track in listOf(b, c, x)) {
+            val plan = assertNotNull(manager.planSwipe(previous = false))
+            assertEquals(track, plan.track)
+            assertTrue(manager.commitSwipe(plan))
+            assertEquals(track, manager.upNextQueue.state.current?.track)
+            manager.resetLoadingFlags()
+            manager.setInitialTrack(track)
+        }
+    }
+
+    @Test
+    fun swipeBackwardUsesHistoryEvenAfterFiveSeconds() = fixture { manager ->
+        manager.setInitialTrack(b)
+        manager.queueManager.recordPlayed(a.id)
+        manager.queueManager.recordPlayed("removed")
+        manager.seekTo(12_000)
+        assertEquals(12_000L, manager.positionMs)
+        val plan = assertNotNull(manager.planSwipe(previous = true))
+
+        assertEquals(a, plan.track)
+        assertTrue(manager.commitSwipe(plan))
+        assertEquals(listOf(b.id), manager.forwardHistory.toList())
+        assertTrue(manager.isPrevLoading)
+    }
+
+    @Test
+    fun swipeForwardUsesTrackStoredByBackwardNavigation() = fixture { manager ->
+        manager.setInitialTrack(a)
+        manager.queueManager.recordForward(b.id)
+
+        val forward = assertNotNull(manager.planSwipe(previous = false))
+        assertEquals(b, forward.track)
+        assertTrue(manager.commitSwipe(forward))
+        assertTrue(manager.forwardHistory.isEmpty())
+    }
+
+    @Test
+    fun atTheEndOfTheLoadedPagePreviewWaitsForTheNextPage() = fixture(listOf(a)) { manager ->
+        val plan = assertNotNull(manager.planSwipe(previous = false))
+        assertNull(plan.track)
+        assertEquals(NavigationTarget.LoadMoreAfter(0), plan.target)
+    }
+
+    @Test
+    fun endOfSearchQueueUsesTheSameRepeatAwareCompletionPath() = fixture(
+        tracks = emptyList(),
+        searchTracks = listOf(a),
+    ) { manager ->
+        val plan = assertNotNull(manager.planSwipe(previous = false))
+        assertNull(plan.track)
+        assertEquals(NavigationTarget.LoadMoreAfter(0), plan.target)
+    }
+
+    @Test
+    fun observingShuffleKeepsTheSameCandidateWithoutAdvancingTheCycle() = fixture { manager ->
+        manager.queueManager.isShuffleEnabled = true
+        val plan = assertNotNull(manager.planSwipe(previous = false))
+        assertTrue(plan.track in listOf(b, c))
+        repeat(5) {
+            assertEquals(plan, manager.planSwipe(previous = false))
+            assertEquals(plan.track, manager.calculateNextTrackCandidate())
+        }
+        assertTrue(manager.queueManager.playedInCycleTrackIds.isEmpty())
+        assertTrue(manager.commitSwipe(plan))
+        assertTrue(manager.queueManager.playedInCycleTrackIds.contains(a.id))
     }
 
     @Test

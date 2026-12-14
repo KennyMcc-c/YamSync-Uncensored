@@ -1,11 +1,16 @@
 package io.github.audiz.settings
 
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import io.github.audiz.AppConfigKeys
 import io.github.audiz.YandexCookieService
 import io.github.audiz.api.MusicRepository
+import io.github.audiz.dsp.AudioVisualizer
+import io.github.audiz.ui.HomeLayout
+import io.github.audiz.ui.TrackTitleMarqueeMode
+import io.github.audiz.ui.defaultAppTheme
 import io.github.audiz.getDefaultMusicDir
 import io.github.audiz.loadAppConfig
 import io.github.audiz.loadMusicStoragePath
@@ -14,6 +19,7 @@ import io.github.audiz.loadSavedSessionToken
 import io.github.audiz.saveAppConfig
 import io.github.audiz.saveMusicStoragePath
 import io.github.audiz.saveSessionToken
+import io.github.audiz.ui.AppInterfaceStyle
 
 private val interfaceModes = setOf("mobile", "desktop", "car")
 
@@ -56,11 +62,24 @@ class SettingsManager(
     var selectedQuality by mutableStateOf(loadAppConfig(AppConfigKeys.DOWNLOAD_QUALITY) ?: "1")
         private set
 
-    // 🎨 Тема (Dark, Light, System)
-    var appTheme by mutableStateOf(loadAppConfig(AppConfigKeys.APP_THEME) ?: "Dark")
+    // 🎨 Тема (System на macOS, Dark на остальных платформах)
+    var appTheme by mutableStateOf(loadAppConfig(AppConfigKeys.APP_THEME) ?: defaultAppTheme())
         private set
 
     var accentColor by mutableStateOf(loadAppConfig(AppConfigKeys.ACCENT_COLOR) ?: "purple")
+        private set
+
+    /** Тонкая подстройка яркости акцента: -1 — максимально темнее, 0 — исходный цвет, 1 — максимально светлее. */
+    var accentShade by mutableFloatStateOf(loadAccentAdjustment(AppConfigKeys.ACCENT_SHADE))
+        private set
+
+    /** Подстройка оттенка акцента к соседним цветам палитры: -1..1, 0 — исходный оттенок. */
+    var accentTone by mutableFloatStateOf(loadAccentAdjustment(AppConfigKeys.ACCENT_TONE))
+        private set
+
+    var interfaceStyle by mutableStateOf(
+        AppInterfaceStyle.fromKey(loadAppConfig(AppConfigKeys.APP_INTERFACE_STYLE)).key
+    )
         private set
 
     var uiMode by mutableStateOf(
@@ -77,6 +96,57 @@ class SettingsManager(
         private set
 
     var isUiWatchdogEnabled by mutableStateOf(loadAppConfig(AppConfigKeys.UI_WATCHDOG_ENABLED) == "true")
+        private set
+
+    var isSpectrumVisualizerEnabled by mutableStateOf(AudioVisualizer.isEnabled)
+        private set
+
+    var isLyricsTranslationEnabled by mutableStateOf(
+        loadAppConfig(AppConfigKeys.LYRICS_TRANSLATION_ENABLED) != "false"
+    )
+        private set
+
+    var trackTitleMarqueeMode by mutableStateOf(
+        TrackTitleMarqueeMode.fromKey(loadAppConfig(AppConfigKeys.TRACK_TITLE_MARQUEE_MODE))
+    )
+        private set
+
+    var isHomeHeroBackdropEnabled by mutableStateOf(
+        loadAppConfig(AppConfigKeys.HOME_HERO_BACKDROP_ENABLED) != "false"
+    )
+        private set
+
+    var pinnedHomeHeroCoverUri by mutableStateOf(
+        loadAppConfig(AppConfigKeys.HOME_HERO_PINNED_COVER)?.takeIf { it.isNotBlank() }
+    )
+        private set
+
+    var isHomeRowCoversEnabled by mutableStateOf(
+        loadAppConfig(AppConfigKeys.HOME_ROW_COVERS_ENABLED) != "false"
+    )
+        private set
+
+    var isHomeRowCoversPinned by mutableStateOf(
+        loadAppConfig(AppConfigKeys.HOME_ROW_COVERS_PINNED) == "true"
+    )
+        private set
+
+    var pinnedHomeQuickCoverUri by mutableStateOf(
+        loadAppConfig(AppConfigKeys.HOME_QUICK_PINNED_COVER)?.takeIf { it.isNotBlank() }
+    )
+        private set
+
+    var pinnedHomeSecondaryCoverUri by mutableStateOf(
+        loadAppConfig(AppConfigKeys.HOME_SECONDARY_PINNED_COVER)?.takeIf { it.isNotBlank() }
+    )
+        private set
+
+    var homeLayout by mutableStateOf(HomeLayout.parse(loadAppConfig(AppConfigKeys.HOME_LAYOUT)))
+        private set
+
+    var homeFreshSourceKey by mutableStateOf(
+        loadAppConfig(AppConfigKeys.HOME_FRESH_SOURCE)?.takeIf { it.isNotBlank() }
+    )
         private set
 
     init {
@@ -110,6 +180,32 @@ class SettingsManager(
     fun saveAccentColor(color: String) {
         accentColor = color
         saveAppConfig(AppConfigKeys.ACCENT_COLOR, color)
+    }
+
+    /** Обновляет подстройку яркости; [persist] = false — только живой предпросмотр без записи в конфиг. */
+    fun updateAccentShade(shade: Float, persist: Boolean) {
+        val value = normalizeAccentAdjustment(shade)
+        accentShade = value
+        if (persist) saveAppConfig(AppConfigKeys.ACCENT_SHADE, value.toString())
+    }
+
+    /** Обновляет подстройку оттенка; [persist] = false — только живой предпросмотр без записи в конфиг. */
+    fun updateAccentTone(tone: Float, persist: Boolean) {
+        val value = normalizeAccentAdjustment(tone)
+        accentTone = value
+        if (persist) saveAppConfig(AppConfigKeys.ACCENT_TONE, value.toString())
+    }
+
+    private fun loadAccentAdjustment(key: String): Float =
+        loadAppConfig(key)?.toFloatOrNull()?.takeIf { it.isFinite() }?.coerceIn(-1f, 1f) ?: 0f
+
+    private fun normalizeAccentAdjustment(value: Float): Float =
+        if (value.isFinite()) value.coerceIn(-1f, 1f) else 0f
+
+    fun saveInterfaceStyle(style: String) {
+        val normalized = AppInterfaceStyle.fromKey(style).key
+        interfaceStyle = normalized
+        saveAppConfig(AppConfigKeys.APP_INTERFACE_STYLE, normalized)
     }
 
     fun saveUiMode(mode: String) {
@@ -156,5 +252,57 @@ class SettingsManager(
         } else {
             io.github.audiz.debug.UiWatchdog.stop()
         }
+    }
+
+    fun toggleSpectrumVisualizer(enabled: Boolean) {
+        isSpectrumVisualizerEnabled = enabled
+        AudioVisualizer.setEnabled(enabled)
+    }
+
+    fun toggleLyricsTranslation(enabled: Boolean) {
+        isLyricsTranslationEnabled = enabled
+        saveAppConfig(AppConfigKeys.LYRICS_TRANSLATION_ENABLED, enabled.toString())
+    }
+
+    fun saveTrackTitleMarqueeMode(mode: TrackTitleMarqueeMode) {
+        trackTitleMarqueeMode = mode
+        saveAppConfig(AppConfigKeys.TRACK_TITLE_MARQUEE_MODE, mode.key)
+    }
+
+    fun toggleHomeHeroBackdrop(enabled: Boolean) {
+        isHomeHeroBackdropEnabled = enabled
+        saveAppConfig(AppConfigKeys.HOME_HERO_BACKDROP_ENABLED, enabled.toString())
+    }
+
+    fun savePinnedHomeHeroCover(coverUri: String?) {
+        val normalized = coverUri?.takeIf { it.isNotBlank() }
+        pinnedHomeHeroCoverUri = normalized
+        saveAppConfig(AppConfigKeys.HOME_HERO_PINNED_COVER, normalized.orEmpty())
+    }
+
+    fun toggleHomeRowCovers(enabled: Boolean) {
+        isHomeRowCoversEnabled = enabled
+        saveAppConfig(AppConfigKeys.HOME_ROW_COVERS_ENABLED, enabled.toString())
+    }
+
+    fun savePinnedHomeRowCovers(pinned: Boolean, quickCoverUri: String?, secondaryCoverUri: String?) {
+        val quick = quickCoverUri?.takeIf { pinned && it.isNotBlank() }
+        val secondary = secondaryCoverUri?.takeIf { pinned && it.isNotBlank() }
+        isHomeRowCoversPinned = pinned
+        pinnedHomeQuickCoverUri = quick
+        pinnedHomeSecondaryCoverUri = secondary
+        saveAppConfig(AppConfigKeys.HOME_ROW_COVERS_PINNED, pinned.toString())
+        saveAppConfig(AppConfigKeys.HOME_QUICK_PINNED_COVER, quick.orEmpty())
+        saveAppConfig(AppConfigKeys.HOME_SECONDARY_PINNED_COVER, secondary.orEmpty())
+    }
+
+    fun saveHomeLayout(layout: HomeLayout) {
+        homeLayout = layout
+        saveAppConfig(AppConfigKeys.HOME_LAYOUT, layout.serialize())
+    }
+
+    fun saveHomeFreshSource(key: String?) {
+        homeFreshSourceKey = key
+        saveAppConfig(AppConfigKeys.HOME_FRESH_SOURCE, key.orEmpty())
     }
 }

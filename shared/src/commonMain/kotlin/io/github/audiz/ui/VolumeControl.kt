@@ -15,13 +15,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import kotlin.math.roundToInt
 
 @Composable
 fun ThinVerticalSlider(
@@ -112,27 +113,24 @@ internal fun VolumeButtonIcon(
     }
 
     // Shuffle occupies 16×16 units of its 24-unit viewport.
-    // Keep the speaker slightly larger than shuffle to balance its narrower silhouette.
+    // Use uniform per-glyph optical scaling so every volume state matches Shuffle visually.
     val speaker = if (icon == Icons.AutoMirrored.Filled.VolumeMute) {
         Icons.AutoMirrored.Filled.VolumeOff
     } else {
         icon
     }
-    val isQuiet = speaker == Icons.AutoMirrored.Filled.VolumeDown
-    val glyphWidth = if (isQuiet) 13.5f else 18f
-    val glyphHeight = when (speaker) {
-        Icons.AutoMirrored.Filled.VolumeDown -> 16f
-        Icons.AutoMirrored.Filled.VolumeOff -> 18f
-        else -> 17.54f
+    val scale = when (speaker) {
+        Icons.AutoMirrored.Filled.VolumeDown -> 1.18f
+        Icons.AutoMirrored.Filled.VolumeOff -> 16.5f / 18f
+        else -> 16.5f / 17.54f
+    }
+    val iconSize = with(LocalDensity.current) {
+        (shuffleIconSize.toPx() * scale).roundToInt().toDp()
     }
     Icon(
         imageVector = speaker,
         contentDescription = contentDescription,
-        modifier = Modifier.size(shuffleIconSize).graphicsLayer {
-            // The quiet speaker tapers to a point and looks smaller at equal bounds.
-            scaleX = 1.1f * (if (isQuiet) 16.5f else 16f) / glyphWidth
-            scaleY = 1.1f * (if (isQuiet) 18f else 16f) / glyphHeight
-        },
+        modifier = Modifier.size(iconSize),
         tint = tint,
     )
 }
