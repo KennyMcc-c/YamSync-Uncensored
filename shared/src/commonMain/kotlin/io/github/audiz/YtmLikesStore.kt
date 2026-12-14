@@ -3,6 +3,7 @@ package io.github.audiz
 import androidx.compose.runtime.mutableStateListOf
 import io.github.audiz.core.PortableConcurrentMap
 import io.github.audiz.fckcensor.YtmCatalog
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -54,6 +55,11 @@ object YtmLikesStore {
     @kotlin.concurrent.Volatile
     private var initialized = false
 
+    private const val CURRENT_TRACK_METADATA_VERSION = 2
+
+    @kotlin.concurrent.Volatile
+    private var trackMetadataVersion = CURRENT_TRACK_METADATA_VERSION
+
     /**
      * Маркер YTM-сущности для списков с числовыми id (общие вкладки
      * «Мне нравится», открытые альбомы): отрицательный Long, далёкий от
@@ -90,6 +96,7 @@ object YtmLikesStore {
         try {
             val raw = loadAppConfig(AppConfigKeys.YTM_LIKES) ?: return
             val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return
+            trackMetadataVersion = root["trackMetadataVersion"]?.jsonPrimitive?.content?.toIntOrNull() ?: 0
             tracks.addAll(root["tracks"].readList { o ->
                 val id = o["id"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
                     ?: return@readList null
@@ -155,6 +162,49 @@ object YtmLikesStore {
         if (tracks.removeAll { it.videoId == videoId }) persist()
     }
 
+    /**
+     * Восстанавливает старые карточки напрямую по videoId, без поиска по
+     * потенциально неправильному названию. Сами лайки и их порядок сохраняются.
+     * При сетевом сбое миграция остаётся незавершённой и продолжится позже.
+     */
+    suspend fun repairTrackMetadata() {
+        if (trackMetadataVersion >= CURRENT_TRACK_METADATA_VERSION) return
+        val snapshot = tracks.toList()
+        val repairedIds = mutableSetOf<String>()
+        var changed = false
+        for (saved in snapshot) {
+            val fresh = try {
+                YtmCatalog.getTrack(saved.videoId)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                null
+            } ?: continue
+            repairedIds += saved.videoId
+            val index = tracks.indexOfFirst { it.videoId == saved.videoId }
+            if (index < 0) continue
+            val repaired = tracks[index].copy(
+                title = fresh.title,
+                artist = fresh.artistName,
+                artistBrowseId = fresh.artistBrowseId,
+                durationMs = fresh.durationSec * 1000L,
+                coverUrl = fresh.coverUrl,
+                // player.videoDetails не содержит надёжного названия альбома.
+                // Старое значение могло принадлежать чужому треку, поэтому не сохраняем его.
+                albumTitle = fresh.albumTitle,
+            )
+            if (repaired != tracks[index]) {
+                tracks[index] = repaired
+                changed = true
+            }
+        }
+        if (tracks.all { it.videoId in repairedIds }) {
+            changed = changed || trackMetadataVersion != CURRENT_TRACK_METADATA_VERSION
+            trackMetadataVersion = CURRENT_TRACK_METADATA_VERSION
+        }
+        if (changed) persist()
+    }
+
     // ---- исполнители ----
 
     fun isArtistLiked(browseId: String): Boolean = artists.any { it.browseId == browseId }
@@ -213,6 +263,7 @@ object YtmLikesStore {
         try {
             val root = JsonObject(
                 mapOf(
+                    "trackMetadataVersion" to JsonPrimitive(trackMetadataVersion),
                     "tracks" to JsonArray(tracks.map { t ->
                         JsonObject(
                             mapOf(

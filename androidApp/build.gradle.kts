@@ -42,7 +42,7 @@ android {
             ndk.abiFilters += "arm64-v8a"
         }
         targetSdk = 34
-        versionCode = 39
+        versionCode = 40
         versionName = appVersion
     }
 
