@@ -1360,7 +1360,7 @@ volume = playerVolume,
 bitrate = playerBitrate,
 bitrateEstimated = playbackManager.bitrateEstimated,
 playbackSource = playbackManager.playbackSource,
-isShuffleEnabled = isShuffleEnabled,
+isShuffle = isShuffleEnabled,
 repeatMode = playbackManager.repeatMode,
 isNextLoading = isNextTrackLoading,
 isPrevLoading = isPrevTrackLoading,
@@ -1817,7 +1817,7 @@ trackTitle: String,
 searchQuery = trackTitle
 clearSearch()
 closeArtistTracks()
-when {
+when (playlistRef) {
 is SuggestionPlaylistRef.Local -> openLocalPlaylist(playlistRef.playlist)
 is SuggestionPlaylistRef.Yandex -> loadPlaylist(playlistRef.playlist)
 }
