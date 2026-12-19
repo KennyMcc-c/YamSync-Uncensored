@@ -1104,7 +1104,7 @@ fun App() {
                     uiMode = searchViewModel.uiMode,
                     crossfadeSeconds = searchViewModel.playerCrossfadeSeconds,
                     isUiWatchdogActive = searchViewModel.isUiWatchdogActive,
-                    hasPlusSubscription = searchViewModel.hasPlusSubscription,
+                    plusStatus = searchViewModel.plusStatus,
                     aiFilterMode = searchViewModel.aiFilterMode,
                     aiBlacklistVersion = searchViewModel.aiBlacklist?.version,
                     fckCensorControl = searchViewModel.fckCensorControl,
